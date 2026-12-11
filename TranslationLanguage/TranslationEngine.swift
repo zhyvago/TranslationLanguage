@@ -1,0 +1,217 @@
+import Foundation
+import HuggingFace
+import MLX
+import MLXHuggingFace
+import MLXLLM
+import MLXLMCommon
+import Tokenizers
+
+public nonisolated enum TranslationLanguage: String, Sendable, CaseIterable {
+    case en
+    case ru
+
+    public var opposite: TranslationLanguage {
+        self == .en ? .ru : .en
+    }
+}
+
+public nonisolated struct TranslationDirection: Sendable, Equatable {
+    public let source: TranslationLanguage
+    public let target: TranslationLanguage
+
+    public static let enToRu = TranslationDirection(source: .en, target: .ru)
+    public static let ruToEn = TranslationDirection(source: .ru, target: .en)
+}
+
+public nonisolated enum TranslationModelPreset: String, Sendable, CaseIterable {
+    /// ~2.6 GB RAM — минимальный след, оптимум для параллельной работы со звонками
+    case fast4Bit
+    /// ~4.2 GB RAM — выше точность нюансов EN ⇄ RU, комфортно на 24 ГБ
+    case quality8Bit
+
+    var configuration: ModelConfiguration {
+        switch self {
+        case .fast4Bit:
+            return LLMRegistry.translategemma_4b_it_4bit
+        case .quality8Bit:
+            return LLMRegistry.translategemma_4b_it_8bit
+        }
+    }
+}
+
+public nonisolated struct TranslationMetrics: Sendable {
+    public let direction: TranslationDirection
+    public let timeToFirstTokenMs: Int
+    public let totalTimeMs: Int
+    public let tokensPerSecond: Double
+    public let activeMemoryMB: Int
+    public let cacheMemoryMB: Int
+}
+
+public nonisolated enum TranslationEngineError: LocalizedError {
+    case modelNotLoaded
+    case emptyInput
+
+    public var errorDescription: String? {
+        switch self {
+        case .modelNotLoaded: return "Модель перевода ещё не загружена."
+        case .emptyInput: return "Пустой текст для перевода."
+        }
+    }
+}
+
+public actor TranslationEngine {
+    private var container: ModelContainer?
+    private let preset: TranslationModelPreset
+    private let cacheLimitBytes: Int
+
+    /// 256 МБ кэша MLX хватает под активации без раздувания резидентной памяти GPU
+    public init(
+        preset: TranslationModelPreset = .fast4Bit,
+        cacheLimitMB: Int = 256
+    ) {
+        self.preset = preset
+        self.cacheLimitBytes = cacheLimitMB * 1024 * 1024
+        Memory.cacheLimit = self.cacheLimitBytes
+    }
+
+    public var isLoaded: Bool {
+        container != nil
+    }
+
+    /// Скачивает (при первом запуске) и загружает веса TranslateGemma в объединённую память
+    public func loadModel(
+        progressHandler: (@Sendable (Double) -> Void)? = nil
+    ) async throws {
+        if container != nil { return }
+
+        Memory.cacheLimit = cacheLimitBytes
+
+        container = try await LLMModelFactory.shared.loadContainer(
+            from: #hubDownloader(),
+            using: #huggingFaceTokenizerLoader(),
+            configuration: preset.configuration,
+            progress: .download { progress in
+                progressHandler?(progress.fractionCompleted)
+            }
+        )
+    }
+
+    /// Полная выгрузка модели (для режима простоя или смены пресета)
+    public func unloadModel() {
+        container = nil
+        Memory.clearCache()
+    }
+
+    /// Эвристика для рабочих чатов: если кириллицы >= 15% от всех букв, текст считается русским
+    public nonisolated static func detectDirection(for text: String) -> TranslationDirection {
+        var cyrillicCount = 0
+        var latinCount = 0
+
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if (0x0400...0x04FF).contains(v) || (0x0500...0x052F).contains(v) {
+                cyrillicCount += 1
+            } else if (0x0041...0x005A).contains(v) || (0x0061...0x007A).contains(v) {
+                latinCount += 1
+            }
+        }
+
+        let totalLetters = cyrillicCount + latinCount
+        guard totalLetters > 0 else { return .enToRu }
+
+        let cyrillicRatio = Double(cyrillicCount) / Double(totalLetters)
+        return cyrillicRatio >= 0.15 ? .ruToEn : .enToRu
+    }
+
+    /// Потоковый перевод с возвратом метрик скорости и памяти
+    public func translate(
+        _ rawText: String,
+        direction: TranslationDirection? = nil,
+        maxTokens: Int = 512,
+        onChunk: (@Sendable (String) -> Void)? = nil
+    ) async throws -> (text: String, metrics: TranslationMetrics) {
+        guard let container else {
+            throw TranslationEngineError.modelNotLoaded
+        }
+
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw TranslationEngineError.emptyInput
+        }
+
+        let resolvedDirection = direction ?? Self.detectDirection(for: trimmed)
+
+        // TranslateGemma3MessageGenerator ожидает source_lang_code и target_lang_code в additionalContext
+        let userInput = UserInput(
+            chat: [.user(trimmed)],
+            additionalContext: [
+                "source_lang_code": resolvedDirection.source.rawValue,
+                "target_lang_code": resolvedDirection.target.rawValue,
+            ]
+        )
+
+        // Низкая температура — точный перевод без «творческих» вставок
+        let parameters = GenerateParameters(
+            maxTokens: maxTokens,
+            temperature: 0.1
+        )
+
+        let startTime = ContinuousClock.now
+        var firstTokenMs: Int?
+        var tokensPerSecond = 0.0
+        var output = ""
+
+        let lmInput = try await container.prepare(input: userInput)
+        let stream = try await container.generate(input: lmInput, parameters: parameters)
+
+        for await event in stream {
+            switch event {
+            case .chunk(let chunk):
+                if firstTokenMs == nil {
+                    firstTokenMs = elapsedMilliseconds(since: startTime)
+                }
+                output += chunk
+                onChunk?(chunk)
+
+            case .info(let info):
+                tokensPerSecond = info.tokensPerSecond
+
+            default:
+                break
+            }
+        }
+
+        // Очищаем временные буферы после каждого запроса — KV-кэш не копится между переводами
+        Memory.clearCache()
+
+        let totalMs = elapsedMilliseconds(since: startTime)
+        let snapshot = Memory.snapshot()
+        let metrics = TranslationMetrics(
+            direction: resolvedDirection,
+            timeToFirstTokenMs: firstTokenMs ?? totalMs,
+            totalTimeMs: totalMs,
+            tokensPerSecond: tokensPerSecond,
+            activeMemoryMB: snapshot.activeMemory / (1024 * 1024),
+            cacheMemoryMB: snapshot.cacheMemory / (1024 * 1024)
+        )
+
+        return (output.trimmingCharacters(in: .whitespacesAndNewlines), metrics)
+    }
+
+    public func memorySnapshotMB() -> (active: Int, cache: Int, peak: Int) {
+        let s = Memory.snapshot()
+        return (
+            active: s.activeMemory / (1024 * 1024),
+            cache: s.cacheMemory / (1024 * 1024),
+            peak: s.peakMemory / (1024 * 1024)
+        )
+    }
+
+    private func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Int {
+        let duration = ContinuousClock.now - start
+        let seconds = Double(duration.components.seconds)
+        let attoseconds = Double(duration.components.attoseconds) / 1e18
+        return Int((seconds + attoseconds) * 1000.0)
+    }
+}
