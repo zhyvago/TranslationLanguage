@@ -29,11 +29,30 @@
       "version": {
         "up-to-next-major-version": "1.4.0",
       },
+    }, {
+      "kind": "remote",
+      "repository": "https://github.com/FluidInference/FluidAudio",
+      "version": {
+        "branch": "main",
+      },
     },
   ],
   "files": [
-    { "kind": "folder", "path": "TranslationLanguage", "target-membership": [ "TranslationLanguage" ] },
     {
+      "kind": "folder",
+      "path": "TranslationLanguage",
+      "target-membership": [
+        "TranslationLanguage",
+      ],
+      "membership-exceptions": [
+        {
+          "target": "TranslationLanguage",
+          "exclusions": [
+            "Info.plist",
+          ],
+        },
+      ],
+    }, {
       "kind": "group",
       "name": "Products",
       "children": [
@@ -54,6 +73,10 @@
       ],
       "package-product-members": [
         {
+          "package": "FluidAudio",
+          "product-name": "FluidAudio",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
           "package": "mlx-swift-lm",
           "product-name": "MLXHuggingFace",
           "build-phase": { "build-phase": "frameworks" },
@@ -83,6 +106,9 @@
         "ENABLE_APP_SANDBOX": "NO",
         "ENABLE_PREVIEWS": "YES",
         "GENERATE_INFOPLIST_FILE": "YES",
+        "INFOPLIST_FILE": "TranslationLanguage/Info.plist",
+        "INFOPLIST_KEY_LSUIElement": "YES",
+        "INFOPLIST_KEY_NSMicrophoneUsageDescription": "required for voice passthrough and local translation",
         "INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphoneos*]": "YES",
         "INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphonesimulator*]": "YES",
         "INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents[sdk=iphoneos*]": "YES",

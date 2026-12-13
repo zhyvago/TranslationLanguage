@@ -1,0 +1,20 @@
+# macOS
+.DS_Store
+
+# Xcode user-specific state
+xcuserdata/
+*.xcscmblueprint
+*.xccheckout
+*.moved-aside
+
+# Build & archives
+build/
+DerivedData/
+*.xcarchive
+*.app
+*.dSYM.zip
+*.dSYM
+
+# SwiftPM local build cache (Package.resolved остаётся в git для фиксации версий)
+.build/
+.swiftpm/
