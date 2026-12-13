@@ -38,6 +38,7 @@
     },
   ],
   "files": [
+    { "path": "ThirdParty/DeepFilterNet/DeepFilterNet3_onnx.tar.gz", "target-membership": [ "TranslationLanguage/resources" ] },
     {
       "kind": "folder",
       "path": "TranslationLanguage",
@@ -49,6 +50,19 @@
           "target": "TranslationLanguage",
           "exclusions": [
             "Info.plist",
+          ],
+        },
+      ],
+    }, {
+      "kind": "group",
+      "name": "Frameworks",
+      "children": [
+        {
+          "path": "ThirdParty/DeepFilterNet/libdf.dylib",
+          "target-membership": [
+            "TranslationLanguage/frameworks",
+            "TranslationLanguage/frameworks",
+            { "build-phase": "TranslationLanguage/copy/Embed Libraries", "code-sign-on-copy": true },
           ],
         },
       ],
@@ -70,6 +84,11 @@
         "compile-sources",
         "frameworks",
         "resources",
+        {
+          "kind": "copy",
+          "name": "Embed Libraries",
+          "bundle-base-path": "frameworks-directory",
+        },
       ],
       "package-product-members": [
         {
@@ -121,6 +140,10 @@
         "INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone": "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight",
         "LD_RUNPATH_SEARCH_PATHS": "@executable_path/Frameworks",
         "LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]": "@executable_path/../Frameworks",
+        "LIBRARY_SEARCH_PATHS": [
+          "$(inherited)",
+          "$(PROJECT_DIR)/ThirdParty/DeepFilterNet",
+        ],
         "MARKETING_VERSION": "1.0",
         "PRODUCT_BUNDLE_IDENTIFIER": "devplaceholder.$(PROJECT_UNIQUE_VALUE:identifier).$(PRODUCT_NAME:rfc1034identifier)",
         "PRODUCT_NAME": "$(TARGET_NAME)",
@@ -131,6 +154,7 @@
         "SWIFT_APPROACHABLE_CONCURRENCY": "YES",
         "SWIFT_DEFAULT_ACTOR_ISOLATION": "MainActor",
         "SWIFT_EMIT_LOC_STRINGS": "YES",
+        "SWIFT_OBJC_BRIDGING_HEADER": "$(SRCROOT)/ThirdParty/DeepFilterNet/deep_filter.h",
         "SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY": "YES",
         "SWIFT_VERSION": "5.0",
         "TARGETED_DEVICE_FAMILY": "1,2,7",
