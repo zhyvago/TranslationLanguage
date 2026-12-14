@@ -71,6 +71,18 @@ struct SyncTranslatorApp: App {
                         .font(.caption)
                         .disabled(vm.isTapRunning)
 
+                    Toggle("Шумодав DeepFilterNet3 (CPU 48 кГц)", isOn: $vm.isDenoiserEnabled)
+                        .font(.caption)
+
+                    if vm.isDenoiserEnabled {
+                        Picker("Сила:", selection: $vm.denoiserAttenLimDb) {
+                            Text("Мягкий (18 дБ)").tag(Float(18.0))
+                            Text("Макс (100 дБ)").tag(Float(100.0))
+                        }
+                        .pickerStyle(.segmented)
+                        .controlSize(.small)
+                    }
+
                     HStack {
                         Button(vm.isTapRunning ? "Стоп захвата" : "Старт захвата Slack/Teams") {
                             vm.toggleIncomingTap()
@@ -148,12 +160,18 @@ final class TranslatorAppViewModel: ObservableObject {
     @Published var downloadProgress: Double?
     @Published var hasAccessibilityPermission = false
 
-    // Этап 2 (аудио-контур)
+    // Этап 2 (аудио-контур + опциональный шумодав DeepFilterNet3)
     @Published var isTapRunning = false
     @Published var incomingLevel: Float = 0
     @Published var audioStatus = ""
     @Published var isMicBypassOn = false
     @Published var useSystemTapFallback = false
+    @Published var isDenoiserEnabled = false {
+        didSet { incomingTap.setDenoiserEnabled(isDenoiserEnabled) }
+    }
+    @Published var denoiserAttenLimDb: Float = 100.0 {
+        didSet { denoiser.setAttenuationLimit(denoiserAttenLimDb) }
+    }
 
     // Этап 3 (живые субтитры + диаризация спикеров)
     @Published var isSubtitlesRunning = false
@@ -164,6 +182,7 @@ final class TranslatorAppViewModel: ObservableObject {
     private let engine = TranslationEngine(preset: .fast4Bit, cacheLimitMB: 256)
     private let hud = TranslationHUDController()
     private let incomingTap = IncomingCallTap()
+    private let denoiser = DeepFilterNetDenoiser(attenuationLimitDb: 100.0)
     private let virtualMic = VirtualMicRouter()
     private let subtitlePipeline: LiveSubtitlePipeline
     private let subtitlesWindow = LiveSubtitlesWindowController()
@@ -171,6 +190,7 @@ final class TranslatorAppViewModel: ObservableObject {
 
     init() {
         self.subtitlePipeline = LiveSubtitlePipeline(translationEngine: engine)
+        incomingTap.setDenoiser(denoiser)
         hasAccessibilityPermission = SelectionBridge.ensureAccessibilityPermission(prompt: false)
         GlobalHotKeyManager.shared.register { [weak self] action in
             self?.handleHotKey(action)
@@ -249,7 +269,8 @@ final class TranslatorAppViewModel: ObservableObject {
                     vm.audioStatus = "Только нули — проверьте System Audio Recording в настройках macOS"
                 } else {
                     let apps = telemetry.capturedProcessNames.joined(separator: ", ")
-                    vm.audioStatus = "Захват: \(apps) (\(Int(telemetry.inputSampleRate)) Hz → 16 kHz)"
+                    let dfnSuffix = telemetry.denoiserMs.map { String(format: " | DFN %.1fms/40ms", $0) } ?? ""
+                    vm.audioStatus = "Захват: \(apps) (\(Int(telemetry.inputSampleRate)) Hz → 16 kHz)\(dfnSuffix)"
                 }
             }
         }
@@ -476,4 +497,3 @@ final class TranslatorAppViewModel: ObservableObject {
         "\(m.activeMemoryMB)+\(m.cacheMemoryMB)MB"
     }
 }
-

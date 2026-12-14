@@ -18,3 +18,7 @@ DerivedData/
 # SwiftPM local build cache (Package.resolved остаётся в git для фиксации версий)
 .build/
 .swiftpm/
+
+# JetBrains IDE
+.idea/
+*.iml
