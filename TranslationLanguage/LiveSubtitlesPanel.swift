@@ -5,25 +5,57 @@ import SwiftUI
 @MainActor
 final class LiveSubtitlesViewModel: ObservableObject {
     @Published var entries: [SubtitleEntry] = []
-    @Published private(set) var lastEntryID: UUID?
+    @Published var draft: DraftSubtitle?
+    @Published private(set) var scrollTrigger = UUID()
     @Published var speechState: LiveSpeechState = .idle
     @Published var showOriginalEnglish = true
+    @Published var enableDraftTranslation = false {
+        didSet {
+            if enableDraftTranslation != oldValue {
+                onDraftTranslationChanged?(enableDraftTranslation)
+            }
+        }
+    }
+    @Published var isVoiceoverEnabled = false {
+        didSet {
+            if isVoiceoverEnabled != oldValue {
+                onVoiceoverToggleChanged?(isVoiceoverEnabled)
+            }
+        }
+    }
+    @Published var isLoadingVoiceover = false
+    @Published var ttsTelemetry: TTSPlaybackTelemetry = .inactive
     @Published var autoScrollEnabled = true
     @Published var lastError = ""
 
+    var onDraftTranslationChanged: ((Bool) -> Void)?
+    var onVoiceoverToggleChanged: ((Bool) -> Void)?
+
     private let maxEntries = 200
 
-    func append(_ entry: SubtitleEntry) {
-        entries.append(entry)
-        if entries.count > maxEntries {
-            entries.removeFirst(entries.count - maxEntries)
+    func upsert(_ entry: SubtitleEntry) {
+        if let idx = entries.lastIndex(where: { $0.id == entry.id }) {
+            entries[idx] = entry
+        } else {
+            entries.append(entry)
+            if entries.count > maxEntries {
+                entries.removeFirst(entries.count - maxEntries)
+            }
         }
-        lastEntryID = entry.id
+        scrollTrigger = UUID()
+    }
+
+    func updateDraft(_ newDraft: DraftSubtitle?) {
+        draft = newDraft
+        if newDraft != nil {
+            scrollTrigger = UUID()
+        }
     }
 
     func clear() {
         entries.removeAll()
-        lastEntryID = nil
+        draft = nil
+        scrollTrigger = UUID()
         lastError = ""
         autoScrollEnabled = true
     }
@@ -153,6 +185,45 @@ private struct LiveSubtitlesView: View {
 
                     Spacer(minLength: 8)
 
+                    HStack(spacing: 4) {
+                        Button {
+                            vm.isVoiceoverEnabled.toggle()
+                        } label: {
+                            HStack(spacing: 4) {
+                                if vm.isLoadingVoiceover {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                } else {
+                                    Image(systemName: vm.isVoiceoverEnabled ? "speaker.wave.2.fill" : "speaker.slash")
+                                        .font(.system(size: 11))
+                                }
+                                Text("Озвучка")
+                                    .font(.caption.weight(vm.isVoiceoverEnabled ? .semibold : .regular))
+                                if vm.ttsTelemetry.isActive {
+                                    Text(String(format: "%.2fx", vm.ttsTelemetry.currentRate))
+                                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(vm.ttsTelemetry.currentRate > 1.03 ? .orange : .green)
+                                }
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(
+                                vm.isVoiceoverEnabled
+                                    ? (vm.ttsTelemetry.isSpeaking ? Color.green.opacity(0.28) : Color.blue.opacity(0.26))
+                                    : Color.white.opacity(0.08),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(.white.opacity(vm.isVoiceoverEnabled ? 0.95 : 0.72))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(vm.isLoadingVoiceover)
+                    }
+
+                    Toggle("RU черновик", isOn: $vm.enableDraftTranslation)
+                        .toggleStyle(.checkbox)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.84))
+
                     Toggle("Автоскролл", isOn: $vm.autoScrollEnabled)
                         .toggleStyle(.checkbox)
                         .font(.caption)
@@ -187,7 +258,7 @@ private struct LiveSubtitlesView: View {
             ScrollViewReader { proxy in
                 ScrollView(.vertical) {
                     VStack(alignment: .leading, spacing: 10) {
-                        if vm.entries.isEmpty {
+                        if vm.entries.isEmpty && vm.draft == nil {
                             Text("Ожидание речи собеседника...")
                                 .font(.system(size: 14))
                                 .foregroundStyle(.white.opacity(0.5))
@@ -220,9 +291,11 @@ private struct LiveSubtitlesView: View {
                                     .background(speakerColor(for: spIdx).opacity(0.16), in: Capsule())
                                 }
 
-                                Text(entry.translatedText)
+                                Text(entry.isStreaming
+                                     ? (entry.translatedText.isEmpty ? "…" : "\(entry.translatedText) ▍")
+                                     : entry.translatedText)
                                     .font(.system(size: 16, weight: .medium))
-                                    .foregroundStyle(.white)
+                                    .foregroundStyle(entry.isStreaming ? .white.opacity(0.92) : .white)
                                     .fixedSize(horizontal: false, vertical: true)
                                     .textSelection(.enabled)
 
@@ -244,6 +317,50 @@ private struct LiveSubtitlesView: View {
                             .id(entry.id)
                         }
 
+                        if let draft = vm.draft, !draft.originalText.isEmpty {
+                            HStack(alignment: .top, spacing: 8) {
+                                RoundedRectangle(cornerRadius: 1.5)
+                                    .fill(Color.white.opacity(0.28))
+                                    .frame(width: 3)
+
+                                VStack(alignment: .leading, spacing: 3) {
+                                    if let draftRu = draft.draftTranslatedText, !draftRu.isEmpty {
+                                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                            Text(draftRu)
+                                                .font(.system(size: 15, weight: .regular))
+                                                .italic()
+                                                .foregroundStyle(.white.opacity(0.68))
+                                                .fixedSize(horizontal: false, vertical: true)
+                                            if draft.isTranslatingDraft {
+                                                ProgressView()
+                                                    .controlSize(.mini)
+                                            }
+                                        }
+                                    }
+
+                                    if vm.showOriginalEnglish || draft.draftTranslatedText == nil {
+                                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                            Text(draft.originalText)
+                                                .font(.system(size: draft.draftTranslatedText == nil ? 14 : 12))
+                                                .italic()
+                                                .foregroundStyle(.white.opacity(draft.draftTranslatedText == nil ? 0.58 : 0.45))
+                                                .fixedSize(horizontal: false, vertical: true)
+                                            if draft.draftTranslatedText == nil && draft.isTranslatingDraft {
+                                                ProgressView()
+                                                    .controlSize(.mini)
+                                            }
+                                            Spacer(minLength: 8)
+                                            Text("ASR \(draft.asrMs)ms · черновик")
+                                                .font(.system(size: 10, design: .monospaced))
+                                                .foregroundStyle(.white.opacity(0.38))
+                                        }
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .padding(.top, 2)
+                        }
+
                         Color.clear
                             .frame(height: 1)
                             .id(bottomAnchorID)
@@ -260,7 +377,7 @@ private struct LiveSubtitlesView: View {
                 } action: { oldValue, newValue in
                     handleScrollGeometryChange(old: oldValue, new: newValue, proxy: proxy)
                 }
-                .onChange(of: vm.lastEntryID) { _, _ in
+                .onChange(of: vm.scrollTrigger) { _, _ in
                     if vm.autoScrollEnabled {
                         scrollToBottom(proxy)
                     }
@@ -303,6 +420,9 @@ private struct LiveSubtitlesView: View {
     }
 
     private func timingsText(for entry: SubtitleEntry) -> String {
+        if entry.isStreaming {
+            return "ASR \(entry.asrMs)ms · перевод…"
+        }
         if entry.diarMs > 0 {
             return "ASR \(entry.asrMs)ms · DIA \(entry.diarMs)ms · MT \(entry.mtMs)ms"
         }

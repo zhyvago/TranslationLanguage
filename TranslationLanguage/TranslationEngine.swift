@@ -163,9 +163,14 @@ public actor TranslationEngine {
         var output = ""
 
         let lmInput = try await container.prepare(input: userInput)
+        try Task.checkCancellation()
         let stream = try await container.generate(input: lmInput, parameters: parameters)
 
         for await event in stream {
+            if Task.isCancelled {
+                Memory.clearCache()
+                throw CancellationError()
+            }
             switch event {
             case .chunk(let chunk):
                 if firstTokenMs == nil {
@@ -184,6 +189,7 @@ public actor TranslationEngine {
 
         // Очищаем временные буферы после каждого запроса — KV-кэш не копится между переводами
         Memory.clearCache()
+        try Task.checkCancellation()
 
         let totalMs = elapsedMilliseconds(since: startTime)
         let snapshot = Memory.snapshot()
