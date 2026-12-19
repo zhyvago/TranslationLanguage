@@ -7,6 +7,7 @@ public nonisolated struct SubtitleEntry: Identifiable, Sendable {
     public let timestamp: Date
     public let speakerLabel: String?
     public let speakerIndex: Int?
+    public let sourceLanguageCode: String
     public let originalText: String
     public let translatedText: String
     public let asrMs: Int
@@ -14,11 +15,16 @@ public nonisolated struct SubtitleEntry: Identifiable, Sendable {
     public let mtMs: Int
     public let isStreaming: Bool
 
+    public var detectedLanguage: DetectedLanguage {
+        .fromCode(sourceLanguageCode)
+    }
+
     public init(
         id: UUID = UUID(),
         timestamp: Date = Date(),
         speakerLabel: String? = nil,
         speakerIndex: Int? = nil,
+        sourceLanguageCode: String = "en",
         originalText: String,
         translatedText: String,
         asrMs: Int,
@@ -30,6 +36,7 @@ public nonisolated struct SubtitleEntry: Identifiable, Sendable {
         self.timestamp = timestamp
         self.speakerLabel = speakerLabel
         self.speakerIndex = speakerIndex
+        self.sourceLanguageCode = sourceLanguageCode
         self.originalText = originalText
         self.translatedText = translatedText
         self.asrMs = asrMs
@@ -42,17 +49,24 @@ public nonisolated struct SubtitleEntry: Identifiable, Sendable {
 public nonisolated struct DraftSubtitle: Sendable, Equatable {
     public let originalText: String
     public let draftTranslatedText: String?
+    public let sourceLanguageCode: String
     public let asrMs: Int
     public let isTranslatingDraft: Bool
+
+    public var detectedLanguage: DetectedLanguage {
+        .fromCode(sourceLanguageCode)
+    }
 
     public init(
         originalText: String,
         draftTranslatedText: String? = nil,
+        sourceLanguageCode: String = "en",
         asrMs: Int,
         isTranslatingDraft: Bool = false
     ) {
         self.originalText = originalText
         self.draftTranslatedText = draftTranslatedText
+        self.sourceLanguageCode = sourceLanguageCode
         self.asrMs = asrMs
         self.isTranslatingDraft = isTranslatingDraft
     }
@@ -78,6 +92,48 @@ private nonisolated struct CommittedClause: Sendable {
     let asrMs: Int
 }
 
+/// Хранит последний уверенно определённый язык по каждому спикеру и по звонку в целом,
+/// чтобы короткие междометия ("Okay", "Yes") не вызывали ложных переключений языка.
+private nonisolated final class LanguageMemory: @unchecked Sendable {
+    private struct State {
+        var lastCallLanguage: String = "en"
+        var bySpeaker: [Int: String] = [:]
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    func resolve(for text: String, speakerIndex: Int?) -> DetectedLanguage {
+        let fallback = lock.withLock { s -> String in
+            if let idx = speakerIndex, let spLang = s.bySpeaker[idx] {
+                return spLang
+            }
+            return s.lastCallLanguage
+        }
+        let detected = LanguageDetector.detect(for: text, fallbackCode: fallback)
+        if detected.confidence >= 0.55 {
+            lock.withLock { s in
+                s.lastCallLanguage = detected.code
+                if let idx = speakerIndex {
+                    s.bySpeaker[idx] = detected.code
+                }
+            }
+        }
+        return detected
+    }
+
+    func detectForDraft(_ text: String) -> DetectedLanguage {
+        let fallback = lock.withLock { $0.lastCallLanguage }
+        return LanguageDetector.detect(for: text, fallbackCode: fallback)
+    }
+
+    func reset() {
+        lock.withLock { s in
+            s.lastCallLanguage = "en"
+            s.bySpeaker.removeAll()
+        }
+    }
+}
+
 /// Управляет живым черновиком и (опциональным) черновым RU-переводом.
 /// Черновой перевод запускается только при простое Metal GPU и мгновенно отменяется при фиксации клаузы.
 private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable {
@@ -86,6 +142,7 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
         var pendingCommitCount: Int = 0
         var generation: UInt64 = 0
         var currentDraftText: String = ""
+        var currentDraftLangCode: String = "en"
         var currentDraftAsrMs: Int = 0
         var lastDraftRu: String?
         var lastDraftEnForRu: String?
@@ -106,6 +163,7 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
             s.pendingCommitCount = 0
             s.generation &+= 1
             s.currentDraftText = ""
+            s.currentDraftLangCode = "en"
             s.currentDraftAsrMs = 0
             s.lastDraftRu = nil
             s.lastDraftEnForRu = nil
@@ -130,6 +188,7 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
                     : DraftSubtitle(
                         originalText: s.currentDraftText,
                         draftTranslatedText: nil,
+                        sourceLanguageCode: s.currentDraftLangCode,
                         asrMs: s.currentDraftAsrMs,
                         isTranslatingDraft: false
                     )
@@ -167,6 +226,7 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
             s.activeTask = nil
             s.generation &+= 1
             s.currentDraftText = ""
+            s.currentDraftLangCode = "en"
             s.currentDraftAsrMs = 0
             s.lastDraftRu = nil
             s.lastDraftEnForRu = nil
@@ -178,6 +238,7 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
 
     func updateDraft(
         text rawText: String,
+        sourceLanguageCode: String,
         asrMs: Int,
         engine: TranslationEngine
     ) {
@@ -210,10 +271,11 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
             }
 
             s.currentDraftText = text
+            s.currentDraftLangCode = sourceLanguageCode
             s.currentDraftAsrMs = asrMs
 
             let wordCount = text.split(whereSeparator: \.isWhitespace).count
-            let isRussian = TranslationEngine.detectDirection(for: text) == .ruToEn
+            let isRussian = (sourceLanguageCode == "ru")
             let canTranslate = s.enabled
                 && !isRussian
                 && s.pendingCommitCount == 0
@@ -234,6 +296,7 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
             let draft = DraftSubtitle(
                 originalText: text,
                 draftTranslatedText: draftRu,
+                sourceLanguageCode: sourceLanguageCode,
                 asrMs: asrMs,
                 isTranslatingDraft: canTranslate
             )
@@ -250,7 +313,8 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
             do {
                 let result = try await engine.translate(
                     text,
-                    direction: .enToRu,
+                    sourceLanguageCode: sourceLanguageCode,
+                    targetLanguageCode: "ru",
                     maxTokens: 96
                 )
                 guard !Task.isCancelled, !result.text.isEmpty else { return }
@@ -268,6 +332,7 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
                     let updated = DraftSubtitle(
                         originalText: text,
                         draftTranslatedText: result.text,
+                        sourceLanguageCode: sourceLanguageCode,
                         asrMs: s.currentDraftAsrMs,
                         isTranslatingDraft: false
                     )
@@ -285,6 +350,7 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
                     let updated = DraftSubtitle(
                         originalText: text,
                         draftTranslatedText: s.enabled ? s.lastDraftRu : nil,
+                        sourceLanguageCode: sourceLanguageCode,
                         asrMs: s.currentDraftAsrMs,
                         isTranslatingDraft: false
                     )
@@ -313,6 +379,7 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
             s.pendingCommitCount = 0
             s.generation &+= 1
             s.currentDraftText = ""
+            s.currentDraftLangCode = "en"
             s.currentDraftAsrMs = 0
             s.lastDraftRu = nil
             s.lastDraftEnForRu = nil
@@ -608,6 +675,7 @@ public actor LiveSubtitlePipeline {
     private var vadManager: VadManager?
     private var asrManager: AsrManager?
     private let diarizerWorker = SpeakerDiarizerWorker()
+    private let languageMemory = LanguageMemory()
     private let draftCoordinator = DraftTranslationCoordinator()
     private let speechActiveLock = OSAllocatedUnfairLock<Bool>(initialState: false)
 
@@ -663,6 +731,7 @@ public actor LiveSubtitlePipeline {
 
     public func resetSpeakers() {
         diarizerWorker.resetSpeakers()
+        languageMemory.reset()
     }
 
     public func unloadAudioModels() {
@@ -702,6 +771,7 @@ public actor LiveSubtitlePipeline {
         if enableDiarization {
             diarizerWorker.resetSpeakers()
         }
+        languageMemory.reset()
 
         speechActiveLock.withLock { $0 = false }
         draftCoordinator.configure(enabled: enableDraftTranslation, onDraftUpdate: onDraftUpdate)
@@ -714,6 +784,7 @@ public actor LiveSubtitlePipeline {
 
         let engine = self.translationEngine
         let diarizer = self.diarizerWorker
+        let langMemory = self.languageMemory
         let coordinator = self.draftCoordinator
         let speechActive = self.speechActiveLock
         let useDiarization = enableDiarization
@@ -724,19 +795,22 @@ public actor LiveSubtitlePipeline {
                 onStateChange(.processing)
 
                 do {
-                    // Диаризация запускается параллельно с переводом и не задерживает появление текста
-                    async let speakerTask: SpeakerMatch? = useDiarization
-                        ? diarizer.identifySpeaker(in: clause.audio)
+                    // WeSpeaker-диаризация занимает ~15–25 мс — определяем спикера ДО показа строки,
+                    // чтобы бейдж Speaker + Язык появлялся сразу без последующего «прыжка» высоты строки
+                    let speaker: SpeakerMatch? = useDiarization
+                        ? await diarizer.identifySpeaker(in: clause.audio)
                         : nil
 
-                    // Если собеседник заговорил по-русски — не гоняем фразу через TranslateGemma (EN→RU)
-                    if TranslationEngine.detectDirection(for: clause.text) == .ruToEn {
-                        let speaker = await speakerTask
+                    let detectedLang = langMemory.resolve(for: clause.text, speakerIndex: speaker?.index)
+
+                    // Если собеседник говорит по-русски — не гоняем фразу через TranslateGemma
+                    if detectedLang.code == "ru" {
                         onEntryUpsert(SubtitleEntry(
                             id: clause.id,
                             speakerLabel: speaker?.label,
                             speakerIndex: speaker?.index,
-                            originalText: "[RU] \(clause.text)",
+                            sourceLanguageCode: detectedLang.code,
+                            originalText: clause.text,
                             translatedText: clause.text,
                             asrMs: clause.asrMs,
                             diarMs: speaker?.elapsedMs ?? 0,
@@ -744,48 +818,61 @@ public actor LiveSubtitlePipeline {
                             isStreaming: false
                         ))
                     } else {
-                        // Сразу переносим зафиксированный оригинал в ленту и стримим перевод по токенам
+                        // Сразу переносим зафиксированный оригинал в ленту с уже известным спикером и языком
                         let createdAt = Date()
                         onEntryUpsert(SubtitleEntry(
                             id: clause.id,
                             timestamp: createdAt,
-                            speakerLabel: nil,
-                            speakerIndex: nil,
+                            speakerLabel: speaker?.label,
+                            speakerIndex: speaker?.index,
+                            sourceLanguageCode: detectedLang.code,
                             originalText: clause.text,
                             translatedText: "",
                             asrMs: clause.asrMs,
-                            diarMs: 0,
+                            diarMs: speaker?.elapsedMs ?? 0,
                             mtMs: 0,
                             isStreaming: true
                         ))
 
-                        let streamedTextLock = OSAllocatedUnfairLock<String>(initialState: "")
+                        // Группируем частые суб-токенные обновления (~50 мс), чтобы текст плавно «наливался» словами
+                        let streamStateLock = OSAllocatedUnfairLock(initialState: (text: "", lastEmit: ContinuousClock.now))
                         let mtResult = try await engine.translate(
                             clause.text,
-                            direction: .enToRu,
+                            sourceLanguageCode: detectedLang.code,
+                            targetLanguageCode: "ru",
                             maxTokens: 256
                         ) { chunk in
-                            let currentText = streamedTextLock.withLock { acc -> String in
-                                acc += chunk
-                                return acc
+                            let textToEmit: String? = streamStateLock.withLock { s in
+                                s.text += chunk
+                                let now = ContinuousClock.now
+                                let elapsed = now - s.lastEmit
+                                let ms = Double(elapsed.components.seconds) * 1000.0
+                                    + Double(elapsed.components.attoseconds) / 1e15
+                                if ms >= 50.0 || chunk.contains(" ") || chunk.contains("\n") {
+                                    s.lastEmit = now
+                                    return s.text
+                                }
+                                return nil
                             }
-                            onEntryUpsert(SubtitleEntry(
-                                id: clause.id,
-                                timestamp: createdAt,
-                                speakerLabel: nil,
-                                speakerIndex: nil,
-                                originalText: clause.text,
-                                translatedText: currentText,
-                                asrMs: clause.asrMs,
-                                diarMs: 0,
-                                mtMs: 0,
-                                isStreaming: true
-                            ))
+                            if let currentText = textToEmit {
+                                onEntryUpsert(SubtitleEntry(
+                                    id: clause.id,
+                                    timestamp: createdAt,
+                                    speakerLabel: speaker?.label,
+                                    speakerIndex: speaker?.index,
+                                    sourceLanguageCode: detectedLang.code,
+                                    originalText: clause.text,
+                                    translatedText: currentText,
+                                    asrMs: clause.asrMs,
+                                    diarMs: speaker?.elapsedMs ?? 0,
+                                    mtMs: 0,
+                                    isStreaming: true
+                                ))
+                            }
                         }
 
-                        let speaker = await speakerTask
                         let finalText = mtResult.text.isEmpty
-                            ? streamedTextLock.withLock { $0 }.trimmingCharacters(in: .whitespacesAndNewlines)
+                            ? streamStateLock.withLock { $0.text }.trimmingCharacters(in: .whitespacesAndNewlines)
                             : mtResult.text
 
                         if !finalText.isEmpty {
@@ -794,6 +881,7 @@ public actor LiveSubtitlePipeline {
                                 timestamp: createdAt,
                                 speakerLabel: speaker?.label,
                                 speakerIndex: speaker?.index,
+                                sourceLanguageCode: detectedLang.code,
                                 originalText: clause.text,
                                 translatedText: finalText,
                                 asrMs: clause.asrMs,
@@ -892,8 +980,10 @@ public actor LiveSubtitlePipeline {
                         if isFinalFlush || decision.remainingDraftText.isEmpty {
                             coordinator.clear()
                         } else {
+                            let draftLang = langMemory.detectForDraft(decision.remainingDraftText)
                             coordinator.updateDraft(
                                 text: decision.remainingDraftText,
+                                sourceLanguageCode: draftLang.code,
                                 asrMs: asrMs,
                                 engine: engine
                             )
@@ -903,8 +993,10 @@ public actor LiveSubtitlePipeline {
                         samplesSinceLastDraft = 0
                         coordinator.clear()
                     } else if decision.remainingDraftText.count >= 2 {
+                        let draftLang = langMemory.detectForDraft(decision.remainingDraftText)
                         coordinator.updateDraft(
                             text: decision.remainingDraftText,
+                            sourceLanguageCode: draftLang.code,
                             asrMs: asrMs,
                             engine: engine
                         )

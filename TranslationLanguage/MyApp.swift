@@ -154,7 +154,7 @@ struct SyncTranslatorApp: App {
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
-                    Button(vm.isSubtitlesRunning ? "Остановить субтитры" : "Запустить субтитры (EN → RU)") {
+                    Button(vm.isSubtitlesRunning ? "Остановить субтитры" : "Запустить субтитры (Авто → RU)") {
                         Task { await vm.toggleLiveSubtitles() }
                     }
                     .buttonStyle(.borderedProminent)
@@ -521,8 +521,8 @@ final class TranslatorAppViewModel: ObservableObject {
 
             isSubtitlesRunning = true
             subtitlesStatus = isDiarizationEnabled
-                ? "Субтитры активны (EN → RU, спикеры ВКЛ)"
-                : "Субтитры активны (EN → RU)"
+                ? "Субтитры активны (Авто → RU, спикеры ВКЛ)"
+                : "Субтитры активны (Авто → RU)"
         } catch {
             subtitlesStatus = "Ошибка: \(error.localizedDescription)"
         }
@@ -604,7 +604,7 @@ final class TranslatorAppViewModel: ObservableObject {
     private func enqueueVoiceoverIfFinal(_ entry: SubtitleEntry) {
         guard isVoiceoverEnabled,
               !entry.isStreaming,
-              !entry.originalText.hasPrefix("[RU]"),
+              entry.sourceLanguageCode != "ru",
               !entry.translatedText.isEmpty,
               !spokenEntryIDs.contains(entry.id)
         else { return }
