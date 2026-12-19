@@ -120,7 +120,41 @@ struct SyncTranslatorApp: App {
                         .font(.caption)
                         .disabled(vm.isSubtitlesRunning || vm.isLoadingAudioModels)
 
-                    Button(vm.isSubtitlesRunning ? "Остановить субтитры" : "Запустить субтитры (EN → RU)") {
+                    Toggle("Черновой RU-перевод (эксперимент)", isOn: $vm.isDraftTranslationEnabled)
+                        .font(.caption)
+
+                    Toggle("Озвучка перевода (TTS + Ducking)", isOn: Binding(
+                        get: { vm.isVoiceoverEnabled },
+                        set: { newValue in
+                            Task { await vm.setVoiceoverEnabled(newValue) }
+                        }
+                    ))
+                    .font(.caption)
+                    .disabled(vm.isLoadingVoiceover)
+
+                    if vm.isVoiceoverEnabled {
+                        Toggle("Приглушать оригинал звонка (Ducking)", isOn: $vm.isDuckingEnabled)
+                            .font(.caption)
+
+                        if vm.isDuckingEnabled {
+                            Picker("Ducking:", selection: $vm.duckingAttenuationDb) {
+                                Text("-12 дБ").tag(Float(12.0))
+                                Text("-15 дБ").tag(Float(15.0))
+                                Text("-18 дБ").tag(Float(18.0))
+                            }
+                            .pickerStyle(.segmented)
+                            .controlSize(.small)
+                        }
+                    }
+
+                    if !vm.ttsStatus.isEmpty {
+                        Text(vm.ttsStatus)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Button(vm.isSubtitlesRunning ? "Остановить субтитры" : "Запустить субтитры (Авто → RU)") {
                         Task { await vm.toggleLiveSubtitles() }
                     }
                     .buttonStyle(.borderedProminent)
@@ -177,20 +211,100 @@ final class TranslatorAppViewModel: ObservableObject {
     @Published var isSubtitlesRunning = false
     @Published var isLoadingAudioModels = false
     @Published var isDiarizationEnabled = true
+    @Published var isDraftTranslationEnabled = false {
+        didSet {
+            if isDraftTranslationEnabled != oldValue {
+                subtitlePipeline.setDraftTranslationEnabled(isDraftTranslationEnabled)
+                if subtitlesWindow.viewModel.enableDraftTranslation != isDraftTranslationEnabled {
+                    subtitlesWindow.viewModel.enableDraftTranslation = isDraftTranslationEnabled
+                }
+            }
+        }
+    }
     @Published var subtitlesStatus = ""
+
+    // Этап 3+ (синхронная озвучка TTS + адаптивное ускорение + Core Audio ducking)
+    @Published var isVoiceoverEnabled = false
+    @Published var isLoadingVoiceover = false
+    @Published var isDuckingEnabled = true {
+        didSet {
+            guard isDuckingEnabled != oldValue else { return }
+            applyDuckingRoutingState()
+        }
+    }
+    @Published var duckingAttenuationDb: Float = 15.0 {
+        didSet {
+            incomingTap.setDuckingAttenuationDb(duckingAttenuationDb)
+        }
+    }
+    @Published var ttsStatus = ""
 
     private let engine = TranslationEngine(preset: .fast4Bit, cacheLimitMB: 256)
     private let hud = TranslationHUDController()
     private let incomingTap = IncomingCallTap()
     private let denoiser = DeepFilterNetDenoiser(attenuationLimitDb: 100.0)
     private let virtualMic = VirtualMicRouter()
+    private let ttsPlayer = AdaptiveTTSPlayer(synthesizer: SystemSpeechSynthesizer())
     private let subtitlePipeline: LiveSubtitlePipeline
     private let subtitlesWindow = LiveSubtitlesWindowController()
+    private var spokenEntryIDs: Set<UUID> = []
+    private var voiceoverToggleGeneration: UInt64 = 0
     private var activeTask: Task<Void, Never>?
 
     init() {
         self.subtitlePipeline = LiveSubtitlePipeline(translationEngine: engine)
         incomingTap.setDenoiser(denoiser)
+        incomingTap.setDuckingAttenuationDb(duckingAttenuationDb)
+
+        let tap = self.incomingTap
+        let tts = self.ttsPlayer
+
+        incomingTap.onOutputDeviceChanged = {
+            tts.restartAudioEngine()
+        }
+
+        ttsPlayer.onSpeakingStateChanged = { isSpeaking in
+            tap.setDuckingActive(isSpeaking)
+        }
+        ttsPlayer.onTelemetry = { [weak self] telemetry in
+            guard let vm = self else { return }
+            Task { @MainActor in
+                vm.subtitlesWindow.viewModel.ttsTelemetry = telemetry
+                if telemetry.isActive {
+                    let speakingTag = telemetry.isSpeaking ? " · говорит" : ""
+                    let dropTag = telemetry.droppedCount > 0 ? " · проп. \(telemetry.droppedCount)" : ""
+                    vm.ttsStatus = String(
+                        format: "%@ | %.2fx | буфер %.1fs%@%@",
+                        telemetry.voiceName,
+                        telemetry.currentRate,
+                        telemetry.backlogSeconds,
+                        speakingTag,
+                        dropTag
+                    )
+                }
+            }
+        }
+        ttsPlayer.onError = { [weak self] message in
+            guard let vm = self else { return }
+            Task { @MainActor in
+                vm.ttsStatus = message
+                vm.subtitlesWindow.viewModel.lastError = message
+            }
+        }
+
+        subtitlesWindow.viewModel.onDraftTranslationChanged = { [weak self] enabled in
+            guard let self else { return }
+            if self.isDraftTranslationEnabled != enabled {
+                self.isDraftTranslationEnabled = enabled
+            }
+            self.subtitlePipeline.setDraftTranslationEnabled(enabled)
+        }
+        subtitlesWindow.viewModel.onVoiceoverToggleChanged = { [weak self] enabled in
+            guard let self else { return }
+            if self.isVoiceoverEnabled != enabled {
+                Task { await self.setVoiceoverEnabled(enabled) }
+            }
+        }
         hasAccessibilityPermission = SelectionBridge.ensureAccessibilityPermission(prompt: false)
         GlobalHotKeyManager.shared.register { [weak self] action in
             self?.handleHotKey(action)
@@ -200,11 +314,16 @@ final class TranslatorAppViewModel: ObservableObject {
     func shutdown() {
         activeTask?.cancel()
         incomingTap.onPCM16kChunk = nil
+        incomingTap.onOutputDeviceChanged = nil
         incomingTap.stop()
         virtualMic.stop()
         subtitlesWindow.hide()
         let pipeline = self.subtitlePipeline
-        Task { await pipeline.stop() }
+        let tts = self.ttsPlayer
+        Task {
+            await pipeline.stop()
+            await tts.stopAndUnload()
+        }
         GlobalHotKeyManager.shared.unregister()
     }
 
@@ -280,14 +399,16 @@ final class TranslatorAppViewModel: ObservableObject {
                     case .failed:
                         dfnSuffix = " | DFN: ошибка загрузки"
                     }
-                    vm.audioStatus = "Захват: \(apps) (\(Int(telemetry.inputSampleRate)) Hz → 16 kHz)\(dfnSuffix)"
+                    let duckSuffix = telemetry.isDuckingPassThrough ? " | Ducking" : ""
+                    vm.audioStatus = "Захват: \(apps) (\(Int(telemetry.inputSampleRate)) Hz → 16 kHz)\(dfnSuffix)\(duckSuffix)"
                 }
             }
         }
 
         do {
             let mode: TapCaptureMode = useSystemTapFallback ? .systemExcludingSelf : .slackAndTeamsOnly
-            try incomingTap.start(mode: mode)
+            let enableDuckPassThrough = isVoiceoverEnabled && isDuckingEnabled
+            try incomingTap.start(mode: mode, enableDuckingPassThrough: enableDuckPassThrough)
             isTapRunning = true
         } catch {
             audioStatus = error.localizedDescription
@@ -342,6 +463,12 @@ final class TranslatorAppViewModel: ObservableObject {
                 pipeline.enqueuePCM16k(chunk)
             }
 
+            // Если озвучка уже включена пользователем — лениво поднимаем TTS ДО старта tap,
+            // чтобы Core Audio зарегистрировал процесс приложения и исключил петлю в systemExcludingSelf
+            if isVoiceoverEnabled && !ttsPlayer.isRunning {
+                await setVoiceoverEnabled(true)
+            }
+
             if !isTapRunning {
                 toggleIncomingTap()
             }
@@ -350,6 +477,8 @@ final class TranslatorAppViewModel: ObservableObject {
                 subtitlesStatus = audioStatus
                 return
             }
+
+            spokenEntryIDs.removeAll()
 
             subtitlesWindow.show(
                 onClear: {
@@ -363,16 +492,24 @@ final class TranslatorAppViewModel: ObservableObject {
 
             try await subtitlePipeline.start(
                 enableDiarization: isDiarizationEnabled,
+                enableDraftTranslation: isDraftTranslationEnabled,
                 onStateChange: { [weak self] state in
                     guard let vm = self else { return }
                     Task { @MainActor in
                         vm.subtitlesWindow.viewModel.speechState = state
                     }
                 },
-                onEntry: { [weak self] entry in
+                onDraftUpdate: { [weak self] draft in
                     guard let vm = self else { return }
                     Task { @MainActor in
-                        vm.subtitlesWindow.viewModel.append(entry)
+                        vm.subtitlesWindow.viewModel.updateDraft(draft)
+                    }
+                },
+                onEntryUpsert: { [weak self] entry in
+                    guard let vm = self else { return }
+                    Task { @MainActor in
+                        vm.subtitlesWindow.viewModel.upsert(entry)
+                        vm.enqueueVoiceoverIfFinal(entry)
                     }
                 },
                 onError: { [weak self] message in
@@ -385,8 +522,8 @@ final class TranslatorAppViewModel: ObservableObject {
 
             isSubtitlesRunning = true
             subtitlesStatus = isDiarizationEnabled
-                ? "Субтитры активны (EN → RU, спикеры ВКЛ)"
-                : "Субтитры активны (EN → RU)"
+                ? "Субтитры активны (Авто → RU, спикеры ВКЛ)"
+                : "Субтитры активны (Авто → RU)"
         } catch {
             subtitlesStatus = "Ошибка: \(error.localizedDescription)"
         }
@@ -397,10 +534,103 @@ final class TranslatorAppViewModel: ObservableObject {
     func stopLiveSubtitles() async {
         incomingTap.onPCM16kChunk = nil
         await subtitlePipeline.stop()
+        if isVoiceoverEnabled || ttsPlayer.isRunning {
+            await setVoiceoverEnabled(false)
+        }
+        spokenEntryIDs.removeAll()
         subtitlesWindow.hide()
+        subtitlesWindow.viewModel.updateDraft(nil)
         subtitlesWindow.viewModel.speechState = .idle
         isSubtitlesRunning = false
         subtitlesStatus = "Субтитры остановлены"
+    }
+
+    // MARK: - Block 2: Synchronous Voiceover (TTS + Adaptive TimePitch + Core Audio Ducking)
+
+    func setVoiceoverEnabled(_ enabled: Bool) async {
+        voiceoverToggleGeneration &+= 1
+        let myGen = voiceoverToggleGeneration
+
+        if enabled {
+            isLoadingVoiceover = true
+            subtitlesWindow.viewModel.isLoadingVoiceover = true
+            ttsStatus = "Загрузка TTS..."
+
+            do {
+                // 1. Сначала запускаем AVAudioEngine озвучки, чтобы Core Audio зарегистрировал наш PID
+                try await ttsPlayer.start { [weak self] msg in
+                    guard let vm = self else { return }
+                    Task { @MainActor in vm.ttsStatus = msg }
+                }
+
+                // Если за время загрузки пользователь уже выключил озвучку — откатываемся
+                guard voiceoverToggleGeneration == myGen else {
+                    await ttsPlayer.stopAndUnload()
+                    return
+                }
+
+                isVoiceoverEnabled = true
+                if subtitlesWindow.viewModel.isVoiceoverEnabled != true {
+                    subtitlesWindow.viewModel.isVoiceoverEnabled = true
+                }
+
+                // 2. Затем переключаем Process Tap в режим mutedWhenTapped + ducking pass-through
+                applyDuckingRoutingState()
+            } catch {
+                guard voiceoverToggleGeneration == myGen else { return }
+                isVoiceoverEnabled = false
+                if subtitlesWindow.viewModel.isVoiceoverEnabled != false {
+                    subtitlesWindow.viewModel.isVoiceoverEnabled = false
+                }
+                ttsStatus = "Ошибка TTS: \(error.localizedDescription)"
+                subtitlesWindow.viewModel.lastError = ttsStatus
+            }
+
+            if voiceoverToggleGeneration == myGen {
+                isLoadingVoiceover = false
+                subtitlesWindow.viewModel.isLoadingVoiceover = false
+            }
+        } else {
+            isVoiceoverEnabled = false
+            isLoadingVoiceover = false
+            subtitlesWindow.viewModel.isLoadingVoiceover = false
+            if subtitlesWindow.viewModel.isVoiceoverEnabled != false {
+                subtitlesWindow.viewModel.isVoiceoverEnabled = false
+            }
+            // Сначала возвращаем tap в .unmuted, чтобы звук звонка мгновенно пошёл напрямую
+            try? incomingTap.setDuckingPassThroughEnabled(false)
+            await ttsPlayer.stopAndUnload()
+            if voiceoverToggleGeneration == myGen {
+                subtitlesWindow.viewModel.ttsTelemetry = .inactive
+                ttsStatus = ""
+            }
+        }
+    }
+
+    private func applyDuckingRoutingState() {
+        let shouldDuckPassThrough = isVoiceoverEnabled && isDuckingEnabled
+        do {
+            try incomingTap.setDuckingPassThroughEnabled(shouldDuckPassThrough)
+        } catch {
+            ttsStatus = "Ducking недоступен: \(error.localizedDescription)"
+            subtitlesWindow.viewModel.lastError = ttsStatus
+        }
+    }
+
+    private func enqueueVoiceoverIfFinal(_ entry: SubtitleEntry) {
+        guard isVoiceoverEnabled,
+              !entry.isStreaming,
+              entry.sourceLanguageCode != "ru",
+              !entry.translatedText.isEmpty,
+              !spokenEntryIDs.contains(entry.id)
+        else { return }
+
+        spokenEntryIDs.insert(entry.id)
+        if spokenEntryIDs.count > 200 {
+            spokenEntryIDs.removeAll(keepingCapacity: true)
+            spokenEntryIDs.insert(entry.id)
+        }
+        ttsPlayer.enqueue(entry.translatedText, language: .ru)
     }
 
     // MARK: - Stage 1: HotKey Flow

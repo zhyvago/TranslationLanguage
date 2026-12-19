@@ -124,10 +124,32 @@ public actor TranslationEngine {
         return cyrillicRatio >= 0.15 ? .ruToEn : .enToRu
     }
 
-    /// Потоковый перевод с возвратом метрик скорости и памяти
+    /// Потоковый перевод с возвратом метрик скорости и памяти (EN ⇄ RU)
     public func translate(
         _ rawText: String,
         direction: TranslationDirection? = nil,
+        maxTokens: Int = 512,
+        onChunk: (@Sendable (String) -> Void)? = nil
+    ) async throws -> (text: String, metrics: TranslationMetrics) {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw TranslationEngineError.emptyInput
+        }
+        let resolvedDirection = direction ?? Self.detectDirection(for: trimmed)
+        return try await translate(
+            trimmed,
+            sourceLanguageCode: resolvedDirection.source.rawValue,
+            targetLanguageCode: resolvedDirection.target.rawValue,
+            maxTokens: maxTokens,
+            onChunk: onChunk
+        )
+    }
+
+    /// Потоковый перевод с произвольной ISO 639-1 языковой парой (все языки TranslateGemma)
+    public func translate(
+        _ rawText: String,
+        sourceLanguageCode: String,
+        targetLanguageCode: String,
         maxTokens: Int = 512,
         onChunk: (@Sendable (String) -> Void)? = nil
     ) async throws -> (text: String, metrics: TranslationMetrics) {
@@ -140,14 +162,19 @@ public actor TranslationEngine {
             throw TranslationEngineError.emptyInput
         }
 
-        let resolvedDirection = direction ?? Self.detectDirection(for: trimmed)
+        let srcCode = sourceLanguageCode.lowercased()
+        let tgtCode = targetLanguageCode.lowercased()
+        let resolvedDirection = TranslationDirection(
+            source: TranslationLanguage(rawValue: srcCode) ?? .en,
+            target: TranslationLanguage(rawValue: tgtCode) ?? .ru
+        )
 
         // TranslateGemma3MessageGenerator ожидает source_lang_code и target_lang_code в additionalContext
         let userInput = UserInput(
             chat: [.user(trimmed)],
             additionalContext: [
-                "source_lang_code": resolvedDirection.source.rawValue,
-                "target_lang_code": resolvedDirection.target.rawValue,
+                "source_lang_code": srcCode,
+                "target_lang_code": tgtCode,
             ]
         )
 
@@ -163,9 +190,14 @@ public actor TranslationEngine {
         var output = ""
 
         let lmInput = try await container.prepare(input: userInput)
+        try Task.checkCancellation()
         let stream = try await container.generate(input: lmInput, parameters: parameters)
 
         for await event in stream {
+            if Task.isCancelled {
+                Memory.clearCache()
+                throw CancellationError()
+            }
             switch event {
             case .chunk(let chunk):
                 if firstTokenMs == nil {
@@ -184,6 +216,7 @@ public actor TranslationEngine {
 
         // Очищаем временные буферы после каждого запроса — KV-кэш не копится между переводами
         Memory.clearCache()
+        try Task.checkCancellation()
 
         let totalMs = elapsedMilliseconds(since: startTime)
         let snapshot = Memory.snapshot()
