@@ -19,35 +19,35 @@ public nonisolated struct SynthesizedAudio: Sendable {
 
 public nonisolated enum SpeechSynthesizerError: LocalizedError {
     case notLoaded
-    case voiceUnavailable(TranslationLanguage)
+    case voiceUnavailable(String)
     case emptyAudio
 
     public var errorDescription: String? {
         switch self {
         case .notLoaded:
-            return "TTS-движок не загружен."
-        case .voiceUnavailable(let lang):
-            return "Не найден системный голос для языка \(lang.rawValue.uppercased())."
+            return "TTS engine is not loaded."
+        case .voiceUnavailable(let code):
+            return "No system voice found for language \(code.uppercased())."
         case .emptyAudio:
-            return "TTS вернул пустой аудиобуфер."
+            return "TTS returned an empty audio buffer."
         }
     }
 }
 
-/// Абстракция локального TTS-движка с ленивой загрузкой/выгрузкой.
-/// Позволяет бесшовно менять бэкенд (System AVSpeechSynthesizer, Piper ONNX, Qwen3-TTS)
-/// без изменений в очереди воспроизведения, AVAudioUnitTimePitch и ducking.
+/// Abstraction for a local TTS engine with lazy load/unload lifecycle.
+/// Allows swapping backends (System AVSpeechSynthesizer, Piper ONNX, Qwen3-TTS)
+/// without changing the playback queue, AVAudioUnitTimePitch, or ducking routing.
 public nonisolated protocol SpeechSynthesizer: Sendable {
     var displayName: String { get }
     var isLoaded: Bool { get }
     func load(onStatus: (@Sendable (String) -> Void)?) async throws
     func unload() async
-    func synthesize(_ text: String, language: TranslationLanguage) async throws -> SynthesizedAudio
+    func synthesize(_ text: String, languageCode: String) async throws -> SynthesizedAudio
 }
 
-/// Встроенный TTS на базе AVSpeechSynthesizer.write(_:toBufferCallback:).
-/// Возвращает сырой PCM (Float32 mono) для дальнейшего воспроизведения через AVAudioUnitTimePitch.
-/// Автоматически выбирает лучший установленный голос macOS (Premium → Enhanced → Default).
+/// Built-in TTS powered by AVSpeechSynthesizer.write(_:toBufferCallback:).
+/// Returns raw mono Float32 PCM for playback through AVAudioUnitTimePitch.
+/// Automatically selects the highest-quality installed macOS voice (Premium -> Enhanced -> Default).
 public nonisolated final class SystemSpeechSynthesizer: SpeechSynthesizer, @unchecked Sendable {
     private nonisolated final class SynthesisJob: @unchecked Sendable {
         let lock = OSAllocatedUnfairLock(initialState: JobState())
@@ -192,11 +192,11 @@ public nonisolated final class SystemSpeechSynthesizer: SpeechSynthesizer, @unch
             return out
         }
 
-        /// Срезает длинные пустые паузы в начале и конце фразы, чтобы клаузы шли плотнее
+        /// Trims leading and trailing silence so consecutive clauses flow tightly
         private static func trimSilence(_ samples: [Float], sampleRate: Double) -> [Float] {
             guard !samples.isEmpty else { return [] }
             let threshold: Float = 0.0025
-            let margin = Int(sampleRate * 0.025) // 25 мс мягкий запас
+            let margin = Int(sampleRate * 0.025) // 25 ms soft padding
 
             var firstNonSilent = 0
             while firstNonSilent < samples.count && abs(samples[firstNonSilent]) < threshold {
@@ -217,8 +217,8 @@ public nonisolated final class SystemSpeechSynthesizer: SpeechSynthesizer, @unch
         }
     }
 
-    /// Потокобезопасный делегат с привязкой к конкретному экземпляру AVSpeechUtterance,
-    /// чтобы отложенный didFinish от предыдущей фразы никогда не оборвал следующую.
+    /// Thread-safe delegate keyed by specific AVSpeechUtterance identity
+    /// so a delayed didFinish from a previous utterance can never abort the next one.
     private nonisolated final class DelegateProxy: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
         private struct Handlers {
             var finish: (@Sendable () -> Void)?
@@ -258,12 +258,15 @@ public nonisolated final class SystemSpeechSynthesizer: SpeechSynthesizer, @unch
         }
     }
 
+    private struct CachedVoice {
+        let identifier: String
+        let label: String
+    }
+
     private struct State {
         var loaded = false
-        var ruVoiceID: String?
-        var ruVoiceName: String = "macOS RU"
-        var enVoiceID: String?
-        var enVoiceName: String = "macOS EN"
+        var cachedVoices: [String: CachedVoice] = [:]
+        var activeVoiceLabel: String = "macOS System"
         var activeJob: SynthesisJob?
     }
 
@@ -279,12 +282,12 @@ public nonisolated final class SystemSpeechSynthesizer: SpeechSynthesizer, @unch
     }
 
     public var displayName: String {
-        stateLock.withLock { "macOS TTS (\($0.ruVoiceName))" }
+        stateLock.withLock { "macOS TTS (\($0.activeVoiceLabel))" }
     }
 
     public func load(onStatus: (@Sendable (String) -> Void)?) async throws {
         if isLoaded { return }
-        onStatus?("Подготовка голоса TTS...")
+        onStatus?("Preparing TTS voice...")
 
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             synthQueue.async { [weak self] in
@@ -293,18 +296,13 @@ public nonisolated final class SystemSpeechSynthesizer: SpeechSynthesizer, @unch
                     return
                 }
 
-                let ruVoice = Self.pickBestVoice(for: .ru)
-                let enVoice = Self.pickBestVoice(for: .en)
-
                 let synth = AVSpeechSynthesizer()
                 synth.delegate = self.delegateProxy
                 self.synthesizer = synth
 
                 self.stateLock.withLock { s in
-                    s.ruVoiceID = ruVoice?.identifier
-                    s.ruVoiceName = ruVoice.map { Self.formatVoiceLabel($0) } ?? "RU по умолчанию"
-                    s.enVoiceID = enVoice?.identifier
-                    s.enVoiceName = enVoice.map { Self.formatVoiceLabel($0) } ?? "EN по умолчанию"
+                    s.cachedVoices.removeAll()
+                    s.activeVoiceLabel = "System Voice"
                     s.loaded = true
                 }
                 continuation.resume()
@@ -326,6 +324,7 @@ public nonisolated final class SystemSpeechSynthesizer: SpeechSynthesizer, @unch
 
                 let pendingJob = self.stateLock.withLock { s -> SynthesisJob? in
                     s.loaded = false
+                    s.cachedVoices.removeAll()
                     let job = s.activeJob
                     s.activeJob = nil
                     return job
@@ -336,15 +335,15 @@ public nonisolated final class SystemSpeechSynthesizer: SpeechSynthesizer, @unch
         }
     }
 
-    public func synthesize(_ text: String, language: TranslationLanguage) async throws -> SynthesizedAudio {
+    public func synthesize(_ text: String, languageCode: String) async throws -> SynthesizedAudio {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw SpeechSynthesizerError.emptyAudio
         }
 
-        let (loaded, voiceID) = stateLock.withLock { s -> (Bool, String?) in
-            let id = (language == .ru) ? s.ruVoiceID : s.enVoiceID
-            return (s.loaded, id)
+        let code = languageCode.lowercased()
+        let (loaded, cachedVoice) = stateLock.withLock { s -> (Bool, CachedVoice?) in
+            (s.loaded, s.cachedVoices[code])
         }
         guard loaded else {
             throw SpeechSynthesizerError.notLoaded
@@ -358,13 +357,31 @@ public nonisolated final class SystemSpeechSynthesizer: SpeechSynthesizer, @unch
                         return
                     }
 
-                    let utterance = AVSpeechUtterance(string: trimmed)
-                    if let voiceID, let voice = AVSpeechSynthesisVoice(identifier: voiceID) {
-                        utterance.voice = voice
+                    let resolvedVoice: AVSpeechSynthesisVoice?
+                    if let cachedVoice, let voice = AVSpeechSynthesisVoice(identifier: cachedVoice.identifier) {
+                        resolvedVoice = voice
+                        self.stateLock.withLock { $0.activeVoiceLabel = cachedVoice.label }
+                    } else if let best = Self.pickBestVoice(for: code) {
+                        resolvedVoice = best
+                        let label = Self.formatVoiceLabel(best)
+                        self.stateLock.withLock { s in
+                            s.cachedVoices[code] = CachedVoice(identifier: best.identifier, label: label)
+                            s.activeVoiceLabel = label
+                        }
+                    } else if let fallback = AVSpeechSynthesisVoice(language: Self.defaultLocale(for: code)) {
+                        resolvedVoice = fallback
+                        self.stateLock.withLock { $0.activeVoiceLabel = "\(code.uppercased()) Default" }
                     } else {
-                        let langCode = (language == .ru) ? "ru-RU" : "en-US"
-                        utterance.voice = AVSpeechSynthesisVoice(language: langCode)
+                        resolvedVoice = nil
                     }
+
+                    guard let resolvedVoice else {
+                        continuation.resume(throwing: SpeechSynthesizerError.voiceUnavailable(code))
+                        return
+                    }
+
+                    let utterance = AVSpeechUtterance(string: trimmed)
+                    utterance.voice = resolvedVoice
                     utterance.rate = AVSpeechUtteranceDefaultSpeechRate
                     utterance.preUtteranceDelay = 0
                     utterance.postUtteranceDelay = 0
@@ -417,33 +434,71 @@ public nonisolated final class SystemSpeechSynthesizer: SpeechSynthesizer, @unch
 
     // MARK: - Voice Selection
 
-    private static func pickBestVoice(for language: TranslationLanguage) -> AVSpeechSynthesisVoice? {
-        let prefix = (language == .ru) ? "ru" : "en-US"
-        let all = AVSpeechSynthesisVoice.speechVoices()
-        let matching = all.filter { $0.language.lowercased().hasPrefix(prefix.lowercased()) }
-        guard !matching.isEmpty else {
-            return AVSpeechSynthesisVoice(language: language == .ru ? "ru-RU" : "en-US")
-        }
-
-        // Предпочитаем Premium > Enhanced > Default; для RU приоритет Милена/Юрий (без novelty-голосов)
-        return matching.max { lhs, rhs in
-            voiceScore(lhs, language: language) < voiceScore(rhs, language: language)
+    private static func defaultLocale(for code: String) -> String {
+        switch code {
+        case "en": return "en-US"
+        case "zh": return "zh-CN"
+        case "pt": return "pt-BR"
+        case "uk": return "uk-UA"
+        case "cs": return "cs-CZ"
+        case "da": return "da-DK"
+        case "sv": return "sv-SE"
+        case "el": return "el-GR"
+        case "et": return "et-EE"
+        case "sl": return "sl-SI"
+        case "ja": return "ja-JP"
+        case "ko": return "ko-KR"
+        default: return "\(code)-\(code.uppercased())"
         }
     }
 
-    private static func voiceScore(_ voice: AVSpeechSynthesisVoice, language: TranslationLanguage) -> Int {
+    private static func pickBestVoice(for languageCode: String) -> AVSpeechSynthesisVoice? {
+        let code = languageCode.lowercased()
+        let all = AVSpeechSynthesisVoice.speechVoices()
+        let matching = all.filter { voice in
+            let vLang = voice.language.lowercased()
+            return vLang == code || vLang.hasPrefix("\(code)-") || vLang.hasPrefix("\(code)_")
+        }
+        guard !matching.isEmpty else {
+            return AVSpeechSynthesisVoice(language: defaultLocale(for: code))
+        }
+
+        // Prefer Premium > Enhanced > Default; prioritize natural non-novelty voices
+        return matching.max { lhs, rhs in
+            voiceScore(lhs, languageCode: code) < voiceScore(rhs, languageCode: code)
+        }
+    }
+
+    private static func voiceScore(_ voice: AVSpeechSynthesisVoice, languageCode: String) -> Int {
         var score = 0
         switch voice.quality {
         case .premium: score += 300
         case .enhanced: score += 200
         default: score += 100
         }
-        let lowerName = voice.name.lowercased()
-        if language == .ru {
-            if lowerName.contains("milena") || lowerName.contains("милена") { score += 30 }
-            if lowerName.contains("yuri") || lowerName.contains("юрий") { score += 25 }
-        } else {
-            if lowerName.contains("samantha") || lowerName.contains("ava") || lowerName.contains("zoe") { score += 30 }
+        if voice.voiceTraits.contains(.isNoveltyVoice) {
+            score -= 200
+        }
+        // Match against identifier (always ASCII across all macOS UI locales) as well as display name
+        let voiceKey = "\(voice.identifier) \(voice.name)".lowercased()
+        let lowerLang = voice.language.lowercased()
+        switch languageCode {
+        case "ru":
+            if voiceKey.contains("milena") { score += 30 }
+            if voiceKey.contains("yuri") { score += 25 }
+        case "en":
+            if lowerLang == "en-us" { score += 20 }
+            if voiceKey.contains("samantha") || voiceKey.contains("ava") || voiceKey.contains("zoe") { score += 30 }
+        case "de":
+            if lowerLang == "de-de" { score += 20 }
+            if voiceKey.contains("anna") || voiceKey.contains("markus") { score += 25 }
+        case "fr":
+            if lowerLang == "fr-fr" { score += 20 }
+            if voiceKey.contains("thomas") || voiceKey.contains("audrey") { score += 25 }
+        case "es":
+            if voiceKey.contains("monica") || voiceKey.contains("paulina") { score += 25 }
+        default:
+            break
         }
         return score
     }

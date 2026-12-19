@@ -8,6 +8,7 @@ public nonisolated struct SubtitleEntry: Identifiable, Sendable {
     public let speakerLabel: String?
     public let speakerIndex: Int?
     public let sourceLanguageCode: String
+    public let targetLanguageCode: String
     public let originalText: String
     public let translatedText: String
     public let asrMs: Int
@@ -25,6 +26,7 @@ public nonisolated struct SubtitleEntry: Identifiable, Sendable {
         speakerLabel: String? = nil,
         speakerIndex: Int? = nil,
         sourceLanguageCode: String = "en",
+        targetLanguageCode: String = "ru",
         originalText: String,
         translatedText: String,
         asrMs: Int,
@@ -37,6 +39,7 @@ public nonisolated struct SubtitleEntry: Identifiable, Sendable {
         self.speakerLabel = speakerLabel
         self.speakerIndex = speakerIndex
         self.sourceLanguageCode = sourceLanguageCode
+        self.targetLanguageCode = targetLanguageCode
         self.originalText = originalText
         self.translatedText = translatedText
         self.asrMs = asrMs
@@ -92,8 +95,8 @@ private nonisolated struct CommittedClause: Sendable {
     let asrMs: Int
 }
 
-/// Хранит последний уверенно определённый язык по каждому спикеру и по звонку в целом,
-/// чтобы короткие междометия ("Okay", "Yes") не вызывали ложных переключений языка.
+/// Tracks the last confidently detected language per speaker and across the call
+/// so short interjections ("Okay", "Yes") do not cause spurious language switches.
 private nonisolated final class LanguageMemory: @unchecked Sendable {
     private struct State {
         var lastCallLanguage: String = "en"
@@ -134,18 +137,19 @@ private nonisolated final class LanguageMemory: @unchecked Sendable {
     }
 }
 
-/// Управляет живым черновиком и (опциональным) черновым RU-переводом.
-/// Черновой перевод запускается только при простое Metal GPU и мгновенно отменяется при фиксации клаузы.
+/// Coordinates live draft updates and optional draft target-language translation.
+/// Draft translation only runs while Metal GPU is idle and is immediately cancelled on clause commit.
 private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable {
     private struct State {
         var enabled: Bool = false
+        var targetLanguageCode: String = "ru"
         var pendingCommitCount: Int = 0
         var generation: UInt64 = 0
         var currentDraftText: String = ""
         var currentDraftLangCode: String = "en"
         var currentDraftAsrMs: Int = 0
-        var lastDraftRu: String?
-        var lastDraftEnForRu: String?
+        var lastDraftTranslation: String?
+        var lastDraftSourceForTranslation: String?
         var activeTask: Task<Void, Never>?
         var onDraftUpdate: (@Sendable (DraftSubtitle?) -> Void)?
     }
@@ -154,23 +158,53 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
 
     func configure(
         enabled: Bool,
+        targetLanguageCode: String,
         onDraftUpdate: @escaping @Sendable (DraftSubtitle?) -> Void
     ) {
+        let normalizedTarget = targetLanguageCode.lowercased()
         let oldTask = lock.withLock { s -> Task<Void, Never>? in
             let old = s.activeTask
             s.activeTask = nil
             s.enabled = enabled
+            s.targetLanguageCode = normalizedTarget
             s.pendingCommitCount = 0
             s.generation &+= 1
             s.currentDraftText = ""
             s.currentDraftLangCode = "en"
             s.currentDraftAsrMs = 0
-            s.lastDraftRu = nil
-            s.lastDraftEnForRu = nil
+            s.lastDraftTranslation = nil
+            s.lastDraftSourceForTranslation = nil
             s.onDraftUpdate = onDraftUpdate
             return old
         }
         oldTask?.cancel()
+    }
+
+    func setTargetLanguageCode(_ code: String) {
+        let normalized = code.lowercased()
+        let action = lock.withLock { s -> (Task<Void, Never>?, (@Sendable (DraftSubtitle?) -> Void)?, DraftSubtitle?) in
+            guard s.targetLanguageCode != normalized else { return (nil, nil, nil) }
+            s.targetLanguageCode = normalized
+            let task = s.activeTask
+            s.activeTask = nil
+            s.generation &+= 1
+            s.lastDraftTranslation = nil
+            s.lastDraftSourceForTranslation = nil
+            let draft: DraftSubtitle? = s.currentDraftText.isEmpty
+                ? nil
+                : DraftSubtitle(
+                    originalText: s.currentDraftText,
+                    draftTranslatedText: s.currentDraftLangCode == normalized ? s.currentDraftText : nil,
+                    sourceLanguageCode: s.currentDraftLangCode,
+                    asrMs: s.currentDraftAsrMs,
+                    isTranslatingDraft: false
+                )
+            return (task, s.onDraftUpdate, draft)
+        }
+        action.0?.cancel()
+        if let callback = action.1, let draft = action.2 {
+            callback(draft)
+        }
     }
 
     func setEnabled(_ enabled: Bool) {
@@ -181,8 +215,8 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
                 let task = s.activeTask
                 s.activeTask = nil
                 s.generation &+= 1
-                s.lastDraftRu = nil
-                s.lastDraftEnForRu = nil
+                s.lastDraftTranslation = nil
+                s.lastDraftSourceForTranslation = nil
                 let draft: DraftSubtitle? = s.currentDraftText.isEmpty
                     ? nil
                     : DraftSubtitle(
@@ -228,8 +262,8 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
             s.currentDraftText = ""
             s.currentDraftLangCode = "en"
             s.currentDraftAsrMs = 0
-            s.lastDraftRu = nil
-            s.lastDraftEnForRu = nil
+            s.lastDraftTranslation = nil
+            s.lastDraftSourceForTranslation = nil
             return (task, s.onDraftUpdate)
         }
         taskToCancel?.cancel()
@@ -253,12 +287,13 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
             immediateDraft: DraftSubtitle,
             taskToCancel: Task<Void, Never>?,
             shouldTranslate: Bool,
+            targetLanguageCode: String,
             myGen: UInt64
         ) in
             let isUnchanged = (text == s.currentDraftText)
             let isGrowingPrefix: Bool
-            if let prevEn = s.lastDraftEnForRu, !prevEn.isEmpty {
-                let a = prevEn.lowercased()
+            if let prevSrc = s.lastDraftSourceForTranslation, !prevSrc.isEmpty {
+                let a = prevSrc.lowercased()
                 let b = text.lowercased()
                 isGrowingPrefix = b.hasPrefix(a) || a.hasPrefix(b)
             } else {
@@ -266,22 +301,23 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
             }
 
             if !isGrowingPrefix {
-                s.lastDraftRu = nil
-                s.lastDraftEnForRu = nil
+                s.lastDraftTranslation = nil
+                s.lastDraftSourceForTranslation = nil
             }
 
             s.currentDraftText = text
             s.currentDraftLangCode = sourceLanguageCode
             s.currentDraftAsrMs = asrMs
 
+            let targetCode = s.targetLanguageCode
             let wordCount = text.split(whereSeparator: \.isWhitespace).count
-            let isRussian = (sourceLanguageCode == "ru")
+            let isSameLanguage = (sourceLanguageCode == targetCode)
             let canTranslate = s.enabled
-                && !isRussian
+                && !isSameLanguage
                 && s.pendingCommitCount == 0
                 && wordCount >= 2
                 && text.count >= 6
-                && (!isUnchanged || s.lastDraftRu == nil)
+                && (!isUnchanged || s.lastDraftTranslation == nil)
 
             let oldTask: Task<Void, Never>?
             if canTranslate {
@@ -292,15 +328,15 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
                 oldTask = nil
             }
 
-            let draftRu: String? = isRussian ? text : (s.enabled ? s.lastDraftRu : nil)
+            let draftTranslated: String? = isSameLanguage ? text : (s.enabled ? s.lastDraftTranslation : nil)
             let draft = DraftSubtitle(
                 originalText: text,
-                draftTranslatedText: draftRu,
+                draftTranslatedText: draftTranslated,
                 sourceLanguageCode: sourceLanguageCode,
                 asrMs: asrMs,
                 isTranslatingDraft: canTranslate
             )
-            return (s.onDraftUpdate, draft, oldTask, canTranslate, s.generation)
+            return (s.onDraftUpdate, draft, oldTask, canTranslate, targetCode, s.generation)
         }
 
         plan.taskToCancel?.cancel()
@@ -314,7 +350,7 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
                 let result = try await engine.translate(
                     text,
                     sourceLanguageCode: sourceLanguageCode,
-                    targetLanguageCode: "ru",
+                    targetLanguageCode: plan.targetLanguageCode,
                     maxTokens: 96
                 )
                 guard !Task.isCancelled, !result.text.isEmpty else { return }
@@ -327,8 +363,8 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
                     else {
                         return (nil, nil)
                     }
-                    s.lastDraftRu = result.text
-                    s.lastDraftEnForRu = text
+                    s.lastDraftTranslation = result.text
+                    s.lastDraftSourceForTranslation = text
                     let updated = DraftSubtitle(
                         originalText: text,
                         draftTranslatedText: result.text,
@@ -342,14 +378,14 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
                     cb(draft)
                 }
             } catch {
-                // CancellationError или временная ошибка черновика не должна мешать основному потоку
+                // CancellationError or transient draft errors must not interrupt the main stream
                 let emit = self.lock.withLock { s -> ((@Sendable (DraftSubtitle?) -> Void)?, DraftSubtitle?) in
                     guard s.generation == plan.myGen, s.currentDraftText == text else {
                         return (nil, nil)
                     }
                     let updated = DraftSubtitle(
                         originalText: text,
-                        draftTranslatedText: s.enabled ? s.lastDraftRu : nil,
+                        draftTranslatedText: s.enabled ? s.lastDraftTranslation : nil,
                         sourceLanguageCode: sourceLanguageCode,
                         asrMs: s.currentDraftAsrMs,
                         isTranslatingDraft: false
@@ -381,8 +417,8 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
             s.currentDraftText = ""
             s.currentDraftLangCode = "en"
             s.currentDraftAsrMs = 0
-            s.lastDraftRu = nil
-            s.lastDraftEnForRu = nil
+            s.lastDraftTranslation = nil
+            s.lastDraftSourceForTranslation = nil
             s.onDraftUpdate = nil
             return task
         }
@@ -390,8 +426,8 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
     }
 }
 
-/// Потокобезопасная обёртка над DiarizerManager с последовательной очередью,
-/// единым пространством WeSpeaker-эмбеддингов, гистерезисом и защитой от «фантомных» спикеров.
+/// Thread-safe wrapper around DiarizerManager with a serial queue,
+/// unified WeSpeaker embedding space, hysteresis, and phantom-speaker protection.
 private nonisolated final class SpeakerDiarizerWorker: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.synctranslator.diarizer", qos: .userInitiated)
     private var diarizer: DiarizerManager?
@@ -400,20 +436,20 @@ private nonisolated final class SpeakerDiarizerWorker: @unchecked Sendable {
     private var lastSpeaker: (rawId: String, label: String, index: Int)?
     private var lastSpeakerAt: Date = .distantPast
 
-    // Кандидат на нового спикера для пограничных расстояний (0.66...0.76):
-    // подтверждается только при повторе на следующей клаузе, чтобы интонация не плодила Speaker 4/5
+    // Candidate for a new speaker in the borderline cosine-distance zone (0.66...0.78):
+    // confirmed only when repeated on the next clause so expressive intonation doesn't spawn phantom speakers
     private var pendingCandidate: (embedding: [Float], createdAt: Date)?
 
-    // Параметры 16 кГц (после обрезки тишины по краям)
-    private let minDiarizationSamples = 12_800      // 0.80 сек — минимум для извлечения эмбеддинга
-    private let minNewSpeakerSamples = 24_000       // 1.50 сек — минимум для немедленного создания нового спикера
-    private let minCandidateSamples = 19_200        // 1.20 сек — минимум для пограничного кандидата
-    private let maxEmbeddingSamples = 160_000       // 10.0 сек — предел окна WeSpeaker
+    // 16 kHz parameters (after trimming edge silence)
+    private let minDiarizationSamples = 12_800      // 0.80 sec — minimum for embedding extraction
+    private let minNewSpeakerSamples = 24_000       // 1.50 sec — minimum for immediate new-speaker creation
+    private let minCandidateSamples = 19_200        // 1.20 sec — minimum for a borderline candidate
+    private let maxEmbeddingSamples = 160_000       // 10.0 sec — WeSpeaker window limit
     private let inheritWindowSeconds: TimeInterval = 3.5
     private let hysteresisWindowSeconds: TimeInterval = 4.0
     private let candidateExpirySeconds: TimeInterval = 10.0
 
-    // Пороги косинусного расстояния (0.0 = идентичны, 1.0 = ортогональны)
+    // Cosine distance thresholds (0.0 = identical, 1.0 = orthogonal)
     private let matchThreshold: Float = 0.66
     private let hysteresisThreshold: Float = 0.72
     private let hysteresisMargin: Float = 0.08
@@ -485,7 +521,7 @@ private nonisolated final class SpeakerDiarizerWorker: @unchecked Sendable {
         let now = Date()
         let voiced = Self.trimEdgeSilence(segment)
 
-        // Короткая реплика ("Okay", "Yes") -> не плодим спикеров, наследуем активного
+        // Short interjection ("Okay", "Yes") -> avoid creating noisy speakers; inherit active speaker
         if voiced.count < minDiarizationSamples {
             if let last = lastSpeaker, now.timeIntervalSince(lastSpeakerAt) <= inheritWindowSeconds {
                 return SpeakerMatch(label: last.label, index: last.index, elapsedMs: 0)
@@ -495,8 +531,8 @@ private nonisolated final class SpeakerDiarizerWorker: @unchecked Sendable {
 
         let start = ContinuousClock.now
         do {
-            // Единый путь извлечения WeSpeaker-эмбеддингов (loop-padded) для всех клауз —
-            // исключает сдвиг пространства между короткими (<3с) и длинными (>3с) фразами.
+            // Unified loop-padded WeSpeaker embedding path for all clauses —
+            // avoids embedding-space shift between short (<3s) and long (>3s) phrases.
             let clip = voiced.count > maxEmbeddingSamples ? Array(voiced.prefix(maxEmbeddingSamples)) : voiced
             let rawEmbedding = try diarizer.extractSpeakerEmbedding(from: clip)
             guard diarizer.validateEmbedding(rawEmbedding) else {
@@ -510,7 +546,7 @@ private nonisolated final class SpeakerDiarizerWorker: @unchecked Sendable {
             let resolvedRawId: String?
 
             if matches.isEmpty {
-                // Первый спикер в разговоре
+                // First speaker in the conversation
                 pendingCandidate = nil
                 resolvedRawId = diarizer.speakerManager.assignSpeaker(
                     normEmb,
@@ -527,7 +563,7 @@ private nonisolated final class SpeakerDiarizerWorker: @unchecked Sendable {
                     return (last.rawId, match.distance)
                 }()
 
-                // 1. Гистерезис активного спикера: не прыгаем на похожего спикера из-за случайной интонации
+                // 1. Active speaker hysteresis: avoid flipping to a similar speaker due to casual intonation
                 if let recent = lastRecent,
                    recent.dist <= hysteresisThreshold,
                    (recent.dist - best.distance) < hysteresisMargin {
@@ -541,7 +577,7 @@ private nonisolated final class SpeakerDiarizerWorker: @unchecked Sendable {
                     }
                     resolvedRawId = recent.rawId
                 } else if best.distance < matchThreshold {
-                    // 2. Уверенное совпадение с известным спикером
+                    // 2. Confident match with an existing speaker
                     pendingCandidate = nil
                     if best.distance < centroidUpdateThreshold && durationSec >= 1.2 {
                         _ = diarizer.speakerManager.assignSpeaker(
@@ -552,7 +588,7 @@ private nonisolated final class SpeakerDiarizerWorker: @unchecked Sendable {
                     }
                     resolvedRawId = best.id
                 } else if clip.count >= minNewSpeakerSamples && best.distance >= strongNewSpeakerThreshold {
-                    // 3. Явно другой голос на достаточно длинной фразе (>= 1.5 сек) -> создаём сразу
+                    // 3. Clearly different voice on a sufficiently long phrase (>= 1.5 sec) -> create immediately
                     pendingCandidate = nil
                     resolvedRawId = diarizer.speakerManager.assignSpeaker(
                         normEmb,
@@ -560,8 +596,8 @@ private nonisolated final class SpeakerDiarizerWorker: @unchecked Sendable {
                         speakerThreshold: 0.01
                     )?.id
                 } else if clip.count >= minCandidateSamples {
-                    // 4. Пограничная зона (0.66...0.78): требуем подтверждение второй клаузой,
-                    //    чтобы эмоциональная реплика одного спикера не создавала фантомных Speaker 4/5
+                    // 4. Borderline zone (0.66...0.78): require confirmation on a second clause
+                    //    so an expressive utterance from one speaker doesn't spawn phantom speakers
                     if let cand = pendingCandidate,
                        now.timeIntervalSince(cand.createdAt) <= candidateExpirySeconds,
                        Self.cosineDistance(normEmb, cand.embedding) < candidateConfirmDistance {
@@ -583,7 +619,7 @@ private nonisolated final class SpeakerDiarizerWorker: @unchecked Sendable {
                         }
                     }
                 } else {
-                    // Короткий шумный кусок (0.8–1.2 сек) с большим расстоянием — не создаём нового спикера
+                    // Short noisy clip (0.8–1.2 sec) with high distance — do not spawn a new speaker
                     if let recent = lastRecent {
                         resolvedRawId = recent.rawId
                     } else if best.distance < 0.80 {
@@ -614,7 +650,7 @@ private nonisolated final class SpeakerDiarizerWorker: @unchecked Sendable {
             lastSpeakerAt = now
             return SpeakerMatch(label: label, index: index, elapsedMs: elapsedMs)
         } catch {
-            // Ошибка диаризации на отдельном куске не должна ломать субтитры
+            // Diarization failure on a single segment must not break subtitles
             return nil
         }
     }
@@ -645,7 +681,7 @@ private nonisolated final class SpeakerDiarizerWorker: @unchecked Sendable {
     private static func trimEdgeSilence(_ samples: [Float]) -> [Float] {
         guard !samples.isEmpty else { return [] }
         let threshold: Float = 0.004
-        let margin = 480 // 30 мс @ 16 кГц
+        let margin = 480 // 30 ms @ 16 kHz
 
         var first = 0
         while first < samples.count && abs(samples[first]) < threshold {
@@ -677,6 +713,7 @@ public actor LiveSubtitlePipeline {
     private let diarizerWorker = SpeakerDiarizerWorker()
     private let languageMemory = LanguageMemory()
     private let draftCoordinator = DraftTranslationCoordinator()
+    private let targetLanguageLock = OSAllocatedUnfairLock<String>(initialState: "ru")
     private let speechActiveLock = OSAllocatedUnfairLock<Bool>(initialState: false)
 
     public private(set) var isRunning = false
@@ -685,12 +722,12 @@ public actor LiveSubtitlePipeline {
     private var translationWorkerTask: Task<Void, Never>?
     private var commitContinuation: AsyncStream<CommittedClause>.Continuation?
 
-    // Параметры 16 кГц моно для двухфазного режима «Черновик + Фиксация»
-    private let vadFrameSize = 4_096         // 256 мс кадр VAD
-    private let preRollMaxSamples = 4_800    // 300 мс pre-roll
-    private let minSpeechSamples = 5_600     // ~0.35 сек — отсекает щелчки и кашель
-    private let minDraftSamples = 9_600      // ~0.60 сек — минимум для первого черновика Parakeet
-    private let draftIntervalSamples = 14_400 // ~0.90 сек — шаг обновления черновика на ANE
+    // 16 kHz mono parameters for two-phase "Draft + Commit" mode
+    private let vadFrameSize = 4_096          // 256 ms VAD frame
+    private let preRollMaxSamples = 4_800     // 300 ms pre-roll
+    private let minSpeechSamples = 5_600      // ~0.35 sec — filters out clicks and coughs
+    private let minDraftSamples = 9_600       // ~0.60 sec — minimum audio for first Parakeet draft
+    private let draftIntervalSamples = 14_400 // ~0.90 sec — ANE draft refresh interval
 
     public init(translationEngine: TranslationEngine) {
         self.translationEngine = translationEngine
@@ -700,23 +737,30 @@ public actor LiveSubtitlePipeline {
         vadManager != nil && asrManager != nil
     }
 
-    /// Переключает экспериментальный черновой RU-перевод на лету без перезапуска субтитров
+    /// Toggles experimental draft translation on the fly without restarting subtitles
     public nonisolated func setDraftTranslationEnabled(_ enabled: Bool) {
         draftCoordinator.setEnabled(enabled)
     }
 
-    /// Скачивает и компилирует CoreML-модели Silero VAD, Parakeet TDT v3 и (опционально) DiarizerManager
+    /// Updates the target translation language on the fly without restarting subtitles
+    public nonisolated func setTargetLanguageCode(_ code: String) {
+        let normalized = code.lowercased()
+        targetLanguageLock.withLock { $0 = normalized }
+        draftCoordinator.setTargetLanguageCode(normalized)
+    }
+
+    /// Downloads and compiles CoreML models for Silero VAD, Parakeet TDT v3, and optionally DiarizerManager
     public func loadAudioModels(
         includeDiarizer: Bool = true,
         onStatus: (@Sendable (String) -> Void)? = nil
     ) async throws {
         if vadManager == nil {
-            onStatus?("Загрузка Silero VAD (CoreML)...")
+            onStatus?("Loading Silero VAD (CoreML)...")
             vadManager = try await VadManager()
         }
 
         if asrManager == nil {
-            onStatus?("Загрузка Parakeet TDT v3 (CoreML, ~500 МБ)...")
+            onStatus?("Loading Parakeet TDT v3 (CoreML, ~500 MB)...")
             let models = try await AsrModels.downloadAndLoad(version: .v3)
             let manager = AsrManager(config: .default)
             try await manager.loadModels(models)
@@ -724,7 +768,7 @@ public actor LiveSubtitlePipeline {
         }
 
         if includeDiarizer && !diarizerWorker.isLoaded {
-            onStatus?("Загрузка Diarizer Pyannote + WeSpeaker (~100 МБ)...")
+            onStatus?("Loading Diarizer Pyannote + WeSpeaker (~100 MB)...")
             try await diarizerWorker.loadIfNeeded()
         }
     }
@@ -741,7 +785,7 @@ public actor LiveSubtitlePipeline {
         diarizerWorker.unload()
     }
 
-    /// Потокобезопасный nonisolated-вход для IncomingCallTap.onPCM16kChunk (строгий FIFO)
+    /// Thread-safe nonisolated entry point for IncomingCallTap.onPCM16kChunk (strict FIFO)
     public nonisolated func enqueuePCM16k(_ samples: [Float]) {
         guard !samples.isEmpty else { return }
         pcmContinuationLock.withLock { continuation in
@@ -750,6 +794,7 @@ public actor LiveSubtitlePipeline {
     }
 
     public func start(
+        targetLanguageCode: String = "ru",
         enableDiarization: Bool = true,
         enableDraftTranslation: Bool = false,
         onStateChange: @escaping @Sendable (LiveSpeechState) -> Void,
@@ -773,10 +818,16 @@ public actor LiveSubtitlePipeline {
         }
         languageMemory.reset()
 
+        let normalizedTarget = targetLanguageCode.lowercased()
+        targetLanguageLock.withLock { $0 = normalizedTarget }
         speechActiveLock.withLock { $0 = false }
-        draftCoordinator.configure(enabled: enableDraftTranslation, onDraftUpdate: onDraftUpdate)
+        draftCoordinator.configure(
+            enabled: enableDraftTranslation,
+            targetLanguageCode: normalizedTarget,
+            onDraftUpdate: onDraftUpdate
+        )
 
-        // 1. Воркер перевода (Metal GPU) + диаризация: полностью развязан от ANE/VAD
+        // 1. Translation worker (Metal GPU) + diarization: fully decoupled from ANE/VAD
         let (commitStream, commitCont) = AsyncStream<CommittedClause>.makeStream(
             bufferingPolicy: .bufferingNewest(16)
         )
@@ -786,6 +837,7 @@ public actor LiveSubtitlePipeline {
         let diarizer = self.diarizerWorker
         let langMemory = self.languageMemory
         let coordinator = self.draftCoordinator
+        let targetLangLock = self.targetLanguageLock
         let speechActive = self.speechActiveLock
         let useDiarization = enableDiarization
 
@@ -795,21 +847,23 @@ public actor LiveSubtitlePipeline {
                 onStateChange(.processing)
 
                 do {
-                    // WeSpeaker-диаризация занимает ~15–25 мс — определяем спикера ДО показа строки,
-                    // чтобы бейдж Speaker + Язык появлялся сразу без последующего «прыжка» высоты строки
+                    // WeSpeaker diarization takes ~15–25 ms — identify speaker BEFORE rendering the row
+                    // so the Speaker + Language badge appears immediately without a subsequent height jump
                     let speaker: SpeakerMatch? = useDiarization
                         ? await diarizer.identifySpeaker(in: clause.audio)
                         : nil
 
                     let detectedLang = langMemory.resolve(for: clause.text, speakerIndex: speaker?.index)
+                    let targetCode = targetLangLock.withLock { $0 }
 
-                    // Если собеседник говорит по-русски — не гоняем фразу через TranslateGemma
-                    if detectedLang.code == "ru" {
+                    // Skip TranslateGemma when the speaker is already speaking the target language
+                    if detectedLang.code == targetCode {
                         onEntryUpsert(SubtitleEntry(
                             id: clause.id,
                             speakerLabel: speaker?.label,
                             speakerIndex: speaker?.index,
                             sourceLanguageCode: detectedLang.code,
+                            targetLanguageCode: targetCode,
                             originalText: clause.text,
                             translatedText: clause.text,
                             asrMs: clause.asrMs,
@@ -818,7 +872,7 @@ public actor LiveSubtitlePipeline {
                             isStreaming: false
                         ))
                     } else {
-                        // Сразу переносим зафиксированный оригинал в ленту с уже известным спикером и языком
+                        // Immediately place the committed original in the feed with speaker and language resolved
                         let createdAt = Date()
                         onEntryUpsert(SubtitleEntry(
                             id: clause.id,
@@ -826,6 +880,7 @@ public actor LiveSubtitlePipeline {
                             speakerLabel: speaker?.label,
                             speakerIndex: speaker?.index,
                             sourceLanguageCode: detectedLang.code,
+                            targetLanguageCode: targetCode,
                             originalText: clause.text,
                             translatedText: "",
                             asrMs: clause.asrMs,
@@ -834,13 +889,13 @@ public actor LiveSubtitlePipeline {
                             isStreaming: true
                         ))
 
-                        // Группируем частые суб-токенные обновления (~50 мс), чтобы текст плавно «наливался» словами
+                        // Coalesce frequent sub-token chunks (~50 ms) so text reveals smoothly by words
                         let streamStateLock = OSAllocatedUnfairLock(initialState: (text: "", lastEmit: ContinuousClock.now))
                         do {
                             let mtResult = try await engine.translate(
                                 clause.text,
                                 sourceLanguageCode: detectedLang.code,
-                                targetLanguageCode: "ru",
+                                targetLanguageCode: targetCode,
                                 maxTokens: 256
                             ) { chunk in
                                 let textToEmit: String? = streamStateLock.withLock { s in
@@ -862,6 +917,7 @@ public actor LiveSubtitlePipeline {
                                         speakerLabel: speaker?.label,
                                         speakerIndex: speaker?.index,
                                         sourceLanguageCode: detectedLang.code,
+                                        targetLanguageCode: targetCode,
                                         originalText: clause.text,
                                         translatedText: currentText,
                                         asrMs: clause.asrMs,
@@ -884,6 +940,7 @@ public actor LiveSubtitlePipeline {
                                 speakerLabel: speaker?.label,
                                 speakerIndex: speaker?.index,
                                 sourceLanguageCode: detectedLang.code,
+                                targetLanguageCode: targetCode,
                                 originalText: clause.text,
                                 translatedText: finalText,
                                 asrMs: clause.asrMs,
@@ -894,7 +951,7 @@ public actor LiveSubtitlePipeline {
                         } catch is CancellationError {
                             throw CancellationError()
                         } catch {
-                            // Закрываем стриминг-строку, чтобы в ленте не зависал курсор «… ▍»
+                            // Finalize the streaming row so a blinking "… ▍" cursor never gets stuck in the feed
                             let partial = streamStateLock.withLock { $0.text }
                                 .trimmingCharacters(in: .whitespacesAndNewlines)
                             onEntryUpsert(SubtitleEntry(
@@ -903,6 +960,7 @@ public actor LiveSubtitlePipeline {
                                 speakerLabel: speaker?.label,
                                 speakerIndex: speaker?.index,
                                 sourceLanguageCode: detectedLang.code,
+                                targetLanguageCode: targetCode,
                                 originalText: clause.text,
                                 translatedText: partial.isEmpty ? clause.text : partial,
                                 asrMs: clause.asrMs,
@@ -916,7 +974,7 @@ public actor LiveSubtitlePipeline {
                 } catch is CancellationError {
                     break
                 } catch {
-                    onError("Ошибка перевода: \(error.localizedDescription)")
+                    onError("Translation error: \(error.localizedDescription)")
                 }
 
                 let queueEmpty = coordinator.noteCommitFinished()
@@ -927,7 +985,7 @@ public actor LiveSubtitlePipeline {
             }
         }
 
-        // 2. Воркер VAD + скользящий ASR (ANE): обновляет черновик каждые ~0.9 сек и фиксирует клаузы
+        // 2. VAD + rolling ASR worker (ANE): refreshes draft every ~0.9 sec and commits completed clauses
         let (pcmStream, pcmCont) = AsyncStream<[Float]>.makeStream(
             bufferingPolicy: .bufferingNewest(128)
         )
@@ -1002,8 +1060,8 @@ public actor LiveSubtitlePipeline {
                         case .enqueued:
                             break
                         case .dropped, .terminated:
-                            // Буфер переполнен (старый элемент сброшен) или поток закрыт —
-                            // корректируем счётчик, чтобы не заблокировать черновой RU-перевод
+                            // Buffer overflowed (oldest item dropped) or stream closed —
+                            // keep pendingCommitCount in sync so draft translation isn't blocked
                             _ = coordinator.noteCommitFinished()
                         @unknown default:
                             break
@@ -1034,7 +1092,7 @@ public actor LiveSubtitlePipeline {
                         )
                     }
                 } catch {
-                    onError("Ошибка ASR: \(error.localizedDescription)")
+                    onError("ASR error: \(error.localizedDescription)")
                     if isFinalFlush {
                         speechBuffer.removeAll(keepingCapacity: true)
                         samplesSinceLastDraft = 0
@@ -1098,7 +1156,7 @@ public actor LiveSubtitlePipeline {
                             }
                         }
                     } catch {
-                        onError("Ошибка VAD: \(error.localizedDescription)")
+                        onError("VAD error: \(error.localizedDescription)")
                     }
                 }
             }

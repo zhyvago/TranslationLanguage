@@ -24,22 +24,22 @@ public nonisolated struct TTSPlaybackTelemetry: Sendable, Equatable {
     )
 }
 
-/// Очередь синхронного TTS-воспроизведения с адаптивным ускорением (AVAudioUnitTimePitch без изменения тембра),
-/// защитой от «снежного кома» и сигналом управления audio ducking.
-/// Переиспользуется и для входящих наушников (Блок 2), и для исходящего виртуального микрофона (Этап 4).
+/// Synchronous TTS playback queue with adaptive time-stretching (AVAudioUnitTimePitch without pitch shift),
+/// snowball-backlog protection, and an audio ducking control signal.
+/// Reusable for both incoming headphones (Block 2) and outgoing virtual microphone (Stage 4).
 public nonisolated final class AdaptiveTTSPlayer: @unchecked Sendable {
     public struct Config: Sendable {
-        /// Порог очереди (сек), до которого скорость остаётся 1.0x
+        /// Queue backlog threshold (seconds) below which playback speed stays at 1.0x
         public let speedupThresholdSeconds: Double
-        /// Порог очереди (сек), на котором достигается максимальное ускорение
+        /// Queue backlog threshold (seconds) at which maximum acceleration is reached
         public let maxSpeedupBacklogSeconds: Double
-        /// Максимальное ускорение воспроизведения без искажения тембра
+        /// Maximum playback acceleration without pitch distortion
         public let maxRate: Float
-        /// Максимальный шаг изменения скорости за один тик (150 мс) — для плавности
+        /// Maximum rate change per tick (150 ms) for smooth transitions
         public let maxRateStep: Float
-        /// Лимит несинтезированной очереди (сек): более старые реплики отбрасываются (они уже в субтитрах)
+        /// Unsynthesized queue limit (seconds): older utterances are dropped (they remain visible in subtitles)
         public let stalenessDropThresholdSeconds: Double
-        /// Максимальное число фраз в ожидании синтеза
+        /// Maximum number of utterances waiting to be synthesized
         public let maxPendingItems: Int
 
         public static let `default` = Config(
@@ -54,7 +54,7 @@ public nonisolated final class AdaptiveTTSPlayer: @unchecked Sendable {
 
     private struct QueuedUtterance: Sendable {
         let text: String
-        let language: TranslationLanguage
+        let languageCode: String
         let estimatedSeconds: Double
     }
 
@@ -112,9 +112,9 @@ public nonisolated final class AdaptiveTTSPlayer: @unchecked Sendable {
         lock.withLock { $0.isRunning }
     }
 
-    /// Лениво загружает TTS-модель и поднимает AVAudioEngine с AVAudioUnitTimePitch.
-    /// ВАЖНО: запускать ДО пересоздания Core Audio Process Tap в режиме systemExcludingSelf,
-    /// чтобы macOS зарегистрировала аудио-процесс приложения для исключения петли.
+    /// Lazily loads the TTS engine and starts AVAudioEngine with AVAudioUnitTimePitch.
+    /// IMPORTANT: Start BEFORE recreating the Core Audio Process Tap in systemExcludingSelf mode
+    /// so macOS registers this app's audio process and avoids a feedback loop.
     public func start(onStatus: (@Sendable (String) -> Void)? = nil) async throws {
         if isRunning { return }
 
@@ -163,7 +163,7 @@ public nonisolated final class AdaptiveTTSPlayer: @unchecked Sendable {
         emitTelemetry()
     }
 
-    /// Останавливает воспроизведение, сбрасывает очередь и полностью выгружает TTS-движок из памяти.
+    /// Stops playback, clears the queue, and completely unloads the TTS engine from memory.
     public func stopAndUnload() async {
         let (waiter, wasSpeaking) = lock.withLock { s -> (CheckedContinuation<QueuedUtterance?, Never>?, Bool) in
             s.isRunning = false
@@ -200,20 +200,29 @@ public nonisolated final class AdaptiveTTSPlayer: @unchecked Sendable {
         onTelemetry?(.inactive)
     }
 
-    /// Добавляет готовую фразу в FIFO-очередь озвучки (с защитой от «снежного кома»).
-    public func enqueue(_ rawText: String, language: TranslationLanguage = .ru) {
+    /// Appends a finalized phrase to the FIFO voiceover queue (with snowball-backlog protection).
+    public func enqueue(_ rawText: String, languageCode: String = "ru") {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard text.count >= 2 else { return }
 
-        let charsPerSec: Double = (language == .ru) ? 14.5 : 16.5
+        let code = languageCode.lowercased()
+        let charsPerSec: Double
+        switch code {
+        case "ja", "zh", "ko":
+            charsPerSec = 6.5
+        case "ru", "uk", "bg", "de":
+            charsPerSec = 14.5
+        default:
+            charsPerSec = 16.5
+        }
         let estSec = max(0.55, Double(text.count) / charsPerSec)
-        let item = QueuedUtterance(text: text, language: language, estimatedSeconds: estSec)
+        let item = QueuedUtterance(text: text, languageCode: code, estimatedSeconds: estSec)
 
         let waiterToResume: CheckedContinuation<QueuedUtterance?, Never>? = lock.withLock { s in
             guard s.isRunning else { return nil }
 
-            // Защита от «снежного кома»: если несинтезированная очередь слишком длинная,
-            // сбрасываем самые старые фразы (пользователь уже видит их в окне субтитров)
+            // Snowball protection: if the unsynthesized queue grows too long,
+            // drop the oldest phrases (the user already sees them in the subtitles window)
             while s.pending.count >= config.maxPendingItems
                     || pendingSecondsLocked(s) > config.stalenessDropThresholdSeconds {
                 guard !s.pending.isEmpty else { break }
@@ -236,7 +245,7 @@ public nonisolated final class AdaptiveTTSPlayer: @unchecked Sendable {
         emitTelemetry()
     }
 
-    /// Перезапускает AVAudioEngine при смене системного аудиовыхода (наушники / AirPods).
+    /// Restarts AVAudioEngine when the system output device changes (headphones / AirPods).
     public func restartAudioEngine() {
         guard isRunning else { return }
         audioQueue.async { [weak self] in
@@ -256,7 +265,7 @@ public nonisolated final class AdaptiveTTSPlayer: @unchecked Sendable {
                 try self.setupAndStartEngineLocked()
                 self.startRateTimerLocked()
             } catch {
-                self.onError?("Ошибка перезапуска TTS-выхода: \(error.localizedDescription)")
+                self.onError?("Failed to restart TTS output: \(error.localizedDescription)")
             }
         }
     }
@@ -270,7 +279,7 @@ public nonisolated final class AdaptiveTTSPlayer: @unchecked Sendable {
             }
 
             do {
-                let audio = try await synthesizer.synthesize(item.text, language: item.language)
+                let audio = try await synthesizer.synthesize(item.text, languageCode: item.languageCode)
                 let stillValid = lock.withLock { s -> Bool in
                     s.isSynthesizing = false
                     s.synthesizingSeconds = 0
@@ -289,7 +298,7 @@ public nonisolated final class AdaptiveTTSPlayer: @unchecked Sendable {
                 if case SpeechSynthesizerError.emptyAudio = error {
                     continue
                 }
-                onError?("Ошибка TTS: \(error.localizedDescription)")
+                onError?("TTS error: \(error.localizedDescription)")
             }
 
             emitTelemetry()
@@ -410,7 +419,7 @@ public nonisolated final class AdaptiveTTSPlayer: @unchecked Sendable {
                 throw NSError(
                     domain: NSOSStatusErrorDomain,
                     code: Int(status),
-                    userInfo: [NSLocalizedDescriptionKey: "Не удалось привязать TTS к аудиоустройству (OSStatus \(status))"]
+                    userInfo: [NSLocalizedDescriptionKey: "Failed to bind TTS to audio device (OSStatus \(status))"]
                 )
             }
         }

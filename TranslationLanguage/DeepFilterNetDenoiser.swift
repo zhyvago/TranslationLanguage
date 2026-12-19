@@ -2,22 +2,22 @@ import Foundation
 import os
 
 public nonisolated enum DenoiserProcessResult: Sendable {
-    /// Модель загружается в фоне — аудио можно пропустить без обработки
+    /// Model is loading in the background — raw audio can pass through unprocessed
     case warmingUp
-    /// Не удалось загрузить модель — аудио пропущено без обработки
+    /// Model failed to initialize — raw audio passes through unprocessed
     case failed
-    /// Модель активна; массив может быть пустым, если накоплено меньше одного кадра (480 сэмплов)
+    /// Model is active; array may be empty when fewer than one frame (480 samples) is buffered
     case processed([Float])
 }
 
 public nonisolated protocol AudioDenoiser: Sendable {
-    /// Запускает асинхронную инициализацию модели в фоне (идемпотентно, не блокирует вызывающий поток)
+    /// Starts asynchronous background model initialization (idempotent, non-blocking)
     func prepareAsync()
-    /// Принимает моно PCM 48 кГц Float32 и возвращает результат обработки (не блокирует на загрузке)
+    /// Accepts 48 kHz mono Float32 PCM and returns the denoising result (never blocks on model load)
     func process48k(_ samples: [Float]) -> DenoiserProcessResult
-    /// Порог подавления в дБ (100 = максимум, 15–20 = мягкий режим)
+    /// Attenuation limit in dB (100 = maximum, 15–20 = gentle mode)
     func setAttenuationLimit(_ limitDb: Float)
-    /// Сбрасывает накопленный буфер и асинхронно освобождает внутреннее состояние модели
+    /// Clears the pending buffer and asynchronously frees the native model state
     func reset()
 }
 
@@ -39,7 +39,7 @@ public nonisolated final class DeepFilterNetDenoiser: AudioDenoiser, @unchecked 
         let initialAttenLimDb: Float
     }
 
-    /// Быстрое управляющее состояние (лок держится наносекунды, никогда во время C-обработки)
+    /// Fast control state (lock held for nanoseconds only, never across C processing)
     private nonisolated struct ControlState: @unchecked Sendable {
         var generation: UInt64 = 0
         var attenLimDb: Float
@@ -47,7 +47,7 @@ public nonisolated final class DeepFilterNetDenoiser: AudioDenoiser, @unchecked 
         var freshlyCreated: CreatedState?
     }
 
-    /// Рабочее состояние C-движка (захватывается только на фоновых потоках, никогда на MainActor)
+    /// Working C-engine state (acquired on background threads only, never on MainActor)
     private nonisolated struct EngineState: @unchecked Sendable {
         var dfState: OpaquePointer?
         var stateGeneration: UInt64 = 0
@@ -95,7 +95,7 @@ public nonisolated final class DeepFilterNetDenoiser: AudioDenoiser, @unchecked 
         guard let initRequest else { return }
 
         guard let path = modelPath, FileManager.default.fileExists(atPath: path) else {
-            print("[DeepFilterNet] Модель DeepFilterNet3_onnx.tar.gz не найдена в Bundle Resources")
+            print("[DeepFilterNet] DeepFilterNet3_onnx.tar.gz not found in Bundle Resources")
             controlLock.withLock { s in
                 if s.generation == initRequest.generation {
                     s.lifecycle = .failed
@@ -104,7 +104,7 @@ public nonisolated final class DeepFilterNetDenoiser: AudioDenoiser, @unchecked 
             return
         }
 
-        // Инициализация ONNX-графа в tract требует увеличенный стек (8 МБ) и выполняется полностью в фоне
+        // tract ONNX graph initialization requires an enlarged stack (8 MB) and runs fully in the background
         let thread = Thread { [weak self] in
             let createdPtr: OpaquePointer? = path.withCString { cPath in
                 df_create(cPath, initRequest.atten, nil)
@@ -123,7 +123,7 @@ public nonisolated final class DeepFilterNetDenoiser: AudioDenoiser, @unchecked 
                     return nil
                 }
 
-                // Если за время загрузки вызвали reset() — освобождаем созданный экземпляр, не «воскрешая» его
+                // If reset() was called while loading, free the newly created state instead of resurrecting it
                 guard s.generation == initRequest.generation,
                       s.lifecycle == .loading(initRequest.generation)
                 else {
@@ -183,7 +183,7 @@ public nonisolated final class DeepFilterNetDenoiser: AudioDenoiser, @unchecked 
         }
 
         guard !samples.isEmpty else {
-            // Всё равно забираем freshlyCreated в EngineState, чтобы не потерять указатель
+            // Still adopt freshlyCreated into EngineState so the pointer is not dropped
             if let freshlyCreated {
                 installFreshState(freshlyCreated, currentGen: currentGen)
             }
@@ -272,7 +272,7 @@ public nonisolated final class DeepFilterNetDenoiser: AudioDenoiser, @unchecked 
             return (s.generation, box)
         }
 
-        // Освобождение C-состояния выполняется асинхронно, чтобы MainActor не ждал df_process_frame
+        // Free native C state asynchronously so MainActor never waits on df_process_frame
         cleanupQueue.async { [weak self] in
             if let orphaned {
                 df_free(orphaned.ptr)

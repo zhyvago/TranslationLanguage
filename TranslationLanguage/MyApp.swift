@@ -10,7 +10,7 @@ struct SyncTranslatorApp: App {
         MenuBarExtra("Translator", systemImage: "character.bubble") {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Button(vm.isLoaded ? "Выгрузить модель" : "Загрузить TranslateGemma 4B") {
+                    Button(vm.isLoaded ? "Unload Model" : "Load TranslateGemma 4B") {
                         Task { await vm.toggleModel() }
                     }
                     .disabled(vm.isBusy || vm.isLoadingAudioModels)
@@ -22,15 +22,45 @@ struct SyncTranslatorApp: App {
                 }
 
                 if !vm.hasAccessibilityPermission {
-                    Button("Выдать доступ Accessibility (для Slack/Teams)") {
+                    Button("Grant Accessibility Permission (for Slack/Teams)") {
                         vm.requestAccessibility()
                     }
                     .buttonStyle(.borderedProminent)
                 }
 
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 8) {
+                        Text("Translate to:")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 78, alignment: .leading)
+                        Picker("Translate to", selection: $vm.targetLanguageCode) {
+                            ForEach(LanguageDetector.supportedTargetLanguages) { lang in
+                                Text("\(lang.flag) \(lang.localizedName)").tag(lang.code)
+                            }
+                        }
+                        .labelsHidden()
+                        .controlSize(.small)
+                    }
+
+                    HStack(spacing: 8) {
+                        Text("Chat reply:")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 78, alignment: .leading)
+                        Picker("Chat reply", selection: $vm.chatReplyLanguageCode) {
+                            ForEach(LanguageDetector.supportedTargetLanguages) { lang in
+                                Text("\(lang.flag) \(lang.localizedName)").tag(lang.code)
+                            }
+                        }
+                        .labelsHidden()
+                        .controlSize(.small)
+                    }
+                }
+
                 Group {
-                    Text("⌥⌘T — перевести выделенное в HUD")
-                    Text("⌥⌘R — перевести и заменить в поле ввода")
+                    Text("⌥⌘T — translate selection to HUD")
+                    Text("⌥⌘R — translate & replace in input field")
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -42,13 +72,13 @@ struct SyncTranslatorApp: App {
                     .font(.body)
                     .border(Color.secondary.opacity(0.3))
 
-                Button("Тест перевода в окне") {
+                Button("Test Translation") {
                     Task { await vm.runManualTranslation() }
                 }
                 .disabled(!vm.isLoaded || vm.isBusy)
 
                 ScrollView {
-                    Text(vm.outputText.isEmpty ? "Здесь появится перевод..." : vm.outputText)
+                    Text(vm.outputText.isEmpty ? "Translation will appear here..." : vm.outputText)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -64,27 +94,27 @@ struct SyncTranslatorApp: App {
                 Divider()
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Аудио-контур (Этап 2)")
+                    Text("Audio Capture & Routing")
                         .font(.caption.weight(.semibold))
 
-                    Toggle("Резервный захват (весь системный звук)", isOn: $vm.useSystemTapFallback)
+                    Toggle("Fallback capture (all system audio)", isOn: $vm.useSystemTapFallback)
                         .font(.caption)
                         .disabled(vm.isTapRunning)
 
-                    Toggle("Шумодав DeepFilterNet3 (CPU 48 кГц)", isOn: $vm.isDenoiserEnabled)
+                    Toggle("DeepFilterNet3 denoiser (CPU 48 kHz)", isOn: $vm.isDenoiserEnabled)
                         .font(.caption)
 
                     if vm.isDenoiserEnabled {
-                        Picker("Сила:", selection: $vm.denoiserAttenLimDb) {
-                            Text("Мягкий (18 дБ)").tag(Float(18.0))
-                            Text("Макс (100 дБ)").tag(Float(100.0))
+                        Picker("Strength:", selection: $vm.denoiserAttenLimDb) {
+                            Text("Soft (18 dB)").tag(Float(18.0))
+                            Text("Max (100 dB)").tag(Float(100.0))
                         }
                         .pickerStyle(.segmented)
                         .controlSize(.small)
                     }
 
                     HStack {
-                        Button(vm.isTapRunning ? "Стоп захвата" : "Старт захвата Slack/Teams") {
+                        Button(vm.isTapRunning ? "Stop Capture" : "Start Slack/Teams Capture") {
                             vm.toggleIncomingTap()
                         }
                         ProgressView(value: Double(vm.incomingLevel), total: 1.0)
@@ -92,10 +122,10 @@ struct SyncTranslatorApp: App {
                     }
 
                     HStack {
-                        Button("Тест-тон в BlackHole") {
+                        Button("Test Tone → BlackHole") {
                             vm.sendTestToneToBlackHole()
                         }
-                        Button(vm.isMicBypassOn ? "Bypass: ВКЛ" : "Bypass: ВЫКЛ") {
+                        Button(vm.isMicBypassOn ? "Bypass: ON" : "Bypass: OFF") {
                             vm.toggleMicBypass()
                         }
                         .buttonStyle(.borderedProminent)
@@ -113,17 +143,17 @@ struct SyncTranslatorApp: App {
                 Divider()
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Живые субтитры (Этап 3)")
+                    Text("Live Subtitles")
                         .font(.caption.weight(.semibold))
 
-                    Toggle("Маркировать спикеров (Speaker 1, 2…)", isOn: $vm.isDiarizationEnabled)
+                    Toggle("Label speakers (Speaker 1, 2…)", isOn: $vm.isDiarizationEnabled)
                         .font(.caption)
                         .disabled(vm.isSubtitlesRunning || vm.isLoadingAudioModels)
 
-                    Toggle("Черновой RU-перевод (эксперимент)", isOn: $vm.isDraftTranslationEnabled)
+                    Toggle("Live draft translation (experimental)", isOn: $vm.isDraftTranslationEnabled)
                         .font(.caption)
 
-                    Toggle("Озвучка перевода (TTS + Ducking)", isOn: Binding(
+                    Toggle("Voiceover (TTS + Ducking)", isOn: Binding(
                         get: { vm.isVoiceoverEnabled },
                         set: { newValue in
                             Task { await vm.setVoiceoverEnabled(newValue) }
@@ -133,14 +163,14 @@ struct SyncTranslatorApp: App {
                     .disabled(vm.isLoadingVoiceover)
 
                     if vm.isVoiceoverEnabled {
-                        Toggle("Приглушать оригинал звонка (Ducking)", isOn: $vm.isDuckingEnabled)
+                        Toggle("Duck original call audio", isOn: $vm.isDuckingEnabled)
                             .font(.caption)
 
                         if vm.isDuckingEnabled {
                             Picker("Ducking:", selection: $vm.duckingAttenuationDb) {
-                                Text("-12 дБ").tag(Float(12.0))
-                                Text("-15 дБ").tag(Float(15.0))
-                                Text("-18 дБ").tag(Float(18.0))
+                                Text("-12 dB").tag(Float(12.0))
+                                Text("-15 dB").tag(Float(15.0))
+                                Text("-18 dB").tag(Float(18.0))
                             }
                             .pickerStyle(.segmented)
                             .controlSize(.small)
@@ -154,7 +184,7 @@ struct SyncTranslatorApp: App {
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
-                    Button(vm.isSubtitlesRunning ? "Остановить субтитры" : "Запустить субтитры (Авто → RU)") {
+                    Button(vm.isSubtitlesRunning ? "Stop Subtitles" : "Start Subtitles (Auto → \(vm.targetLanguageCode.uppercased()))") {
                         Task { await vm.toggleLiveSubtitles() }
                     }
                     .buttonStyle(.borderedProminent)
@@ -171,7 +201,7 @@ struct SyncTranslatorApp: App {
 
                 Divider()
 
-                Button("Выйти") {
+                Button("Quit") {
                     vm.shutdown()
                     NSApplication.shared.terminate(nil)
                 }
@@ -185,8 +215,43 @@ struct SyncTranslatorApp: App {
 
 @MainActor
 final class TranslatorAppViewModel: ObservableObject {
-    // Этапы 0–1 (перевод текста и чатов)
-    @Published var inputText = "Посмотри, пожалуйста, PR по обновлению WebView — на iOS пропадает фокус после модалки."
+    private static let targetLangDefaultsKey = "SyncTranslator.targetLanguageCode"
+    private static let replyLangDefaultsKey = "SyncTranslator.chatReplyLanguageCode"
+
+    // Language preferences (persisted in UserDefaults)
+    @Published var targetLanguageCode: String {
+        didSet {
+            guard targetLanguageCode != oldValue else { return }
+            UserDefaults.standard.set(targetLanguageCode, forKey: Self.targetLangDefaultsKey)
+            if chatReplyLanguageCode == targetLanguageCode {
+                chatReplyLanguageCode = (oldValue != targetLanguageCode)
+                    ? oldValue
+                    : (targetLanguageCode == "en" ? "ru" : "en")
+            }
+            subtitlePipeline.setTargetLanguageCode(targetLanguageCode)
+            if subtitlesWindow.viewModel.targetLanguageCode != targetLanguageCode {
+                subtitlesWindow.viewModel.targetLanguageCode = targetLanguageCode
+            }
+            subtitlesWindow.viewModel.lastError = ""
+            if isSubtitlesRunning {
+                subtitlesStatus = activeSubtitlesStatus()
+            }
+        }
+    }
+    @Published var chatReplyLanguageCode: String {
+        didSet {
+            guard chatReplyLanguageCode != oldValue else { return }
+            UserDefaults.standard.set(chatReplyLanguageCode, forKey: Self.replyLangDefaultsKey)
+            if chatReplyLanguageCode == targetLanguageCode {
+                targetLanguageCode = (oldValue != chatReplyLanguageCode)
+                    ? oldValue
+                    : (chatReplyLanguageCode == "en" ? "ru" : "en")
+            }
+        }
+    }
+
+    // Stages 0–1 (text & chat translation)
+    @Published var inputText = "Please take a look at the WebView update PR — focus is lost on iOS after dismissing the modal."
     @Published var outputText = ""
     @Published var statusLine = ""
     @Published var isLoaded = false
@@ -194,7 +259,7 @@ final class TranslatorAppViewModel: ObservableObject {
     @Published var downloadProgress: Double?
     @Published var hasAccessibilityPermission = false
 
-    // Этап 2 (аудио-контур + опциональный шумодав DeepFilterNet3)
+    // Stage 2 (audio routing + optional DeepFilterNet3 denoiser)
     @Published var isTapRunning = false
     @Published var incomingLevel: Float = 0
     @Published var audioStatus = ""
@@ -207,7 +272,7 @@ final class TranslatorAppViewModel: ObservableObject {
         didSet { denoiser.setAttenuationLimit(denoiserAttenLimDb) }
     }
 
-    // Этап 3 (живые субтитры + диаризация спикеров)
+    // Stage 3 (live subtitles + speaker diarization)
     @Published var isSubtitlesRunning = false
     @Published var isLoadingAudioModels = false
     @Published var isDiarizationEnabled = true
@@ -223,7 +288,7 @@ final class TranslatorAppViewModel: ObservableObject {
     }
     @Published var subtitlesStatus = ""
 
-    // Этап 3+ (синхронная озвучка TTS + адаптивное ускорение + Core Audio ducking)
+    // Stage 3+ (synchronous TTS voiceover + adaptive speedup + Core Audio ducking)
     @Published var isVoiceoverEnabled = false
     @Published var isLoadingVoiceover = false
     @Published var isDuckingEnabled = true {
@@ -252,7 +317,19 @@ final class TranslatorAppViewModel: ObservableObject {
     private var activeTask: Task<Void, Never>?
 
     init() {
+        let savedTarget = UserDefaults.standard.string(forKey: Self.targetLangDefaultsKey) ?? "ru"
+        let validTarget = LanguageDetector.supportedTargetCodes.contains(savedTarget) ? savedTarget : "ru"
+        let savedReply = UserDefaults.standard.string(forKey: Self.replyLangDefaultsKey)
+            ?? (validTarget == "en" ? "ru" : "en")
+        let validReply = LanguageDetector.supportedTargetCodes.contains(savedReply)
+            ? savedReply
+            : (validTarget == "en" ? "ru" : "en")
+        self.targetLanguageCode = validTarget
+        self.chatReplyLanguageCode = (validReply == validTarget) ? (validTarget == "en" ? "ru" : "en") : validReply
+
         self.subtitlePipeline = LiveSubtitlePipeline(translationEngine: engine)
+        self.subtitlePipeline.setTargetLanguageCode(validTarget)
+        self.subtitlesWindow.viewModel.targetLanguageCode = validTarget
         incomingTap.setDenoiser(denoiser)
         incomingTap.setDuckingAttenuationDb(duckingAttenuationDb)
 
@@ -271,10 +348,10 @@ final class TranslatorAppViewModel: ObservableObject {
             Task { @MainActor in
                 vm.subtitlesWindow.viewModel.ttsTelemetry = telemetry
                 if telemetry.isActive {
-                    let speakingTag = telemetry.isSpeaking ? " · говорит" : ""
-                    let dropTag = telemetry.droppedCount > 0 ? " · проп. \(telemetry.droppedCount)" : ""
+                    let speakingTag = telemetry.isSpeaking ? " · speaking" : ""
+                    let dropTag = telemetry.droppedCount > 0 ? " · dropped \(telemetry.droppedCount)" : ""
                     vm.ttsStatus = String(
-                        format: "%@ | %.2fx | буфер %.1fs%@%@",
+                        format: "%@ | %.2fx | queue %.1fs%@%@",
                         telemetry.voiceName,
                         telemetry.currentRate,
                         telemetry.backlogSeconds,
@@ -303,6 +380,12 @@ final class TranslatorAppViewModel: ObservableObject {
             guard let self else { return }
             if self.isVoiceoverEnabled != enabled {
                 Task { await self.setVoiceoverEnabled(enabled) }
+            }
+        }
+        subtitlesWindow.viewModel.onTargetLanguageChanged = { [weak self] newCode in
+            guard let self else { return }
+            if self.targetLanguageCode != newCode {
+                self.targetLanguageCode = newCode
             }
         }
         hasAccessibilityPermission = SelectionBridge.ensureAccessibilityPermission(prompt: false)
@@ -341,7 +424,7 @@ final class TranslatorAppViewModel: ObservableObject {
             }
             await engine.unloadModel()
             isLoaded = false
-            statusLine = "Модель выгружена"
+            statusLine = "Model unloaded"
             return
         }
 
@@ -353,8 +436,13 @@ final class TranslatorAppViewModel: ObservableObject {
         outputText = ""
         defer { isBusy = false }
 
+        let pair = resolveTextTranslationPair(for: inputText)
         do {
-            let result = try await engine.translate(inputText) { [weak self] chunk in
+            let result = try await engine.translate(
+                inputText,
+                sourceLanguageCode: pair.sourceCode,
+                targetLanguageCode: pair.targetCode
+            ) { [weak self] chunk in
                 guard let viewModel = self else { return }
                 Task { @MainActor in
                     viewModel.outputText += chunk
@@ -362,7 +450,7 @@ final class TranslatorAppViewModel: ObservableObject {
             }
             statusLine = formatMetrics(result.metrics)
         } catch {
-            statusLine = "Ошибка: \(error.localizedDescription)"
+            statusLine = "Error: \(error.localizedDescription)"
         }
     }
 
@@ -376,7 +464,7 @@ final class TranslatorAppViewModel: ObservableObject {
             incomingTap.stop()
             isTapRunning = false
             incomingLevel = 0
-            audioStatus = "Захват остановлен"
+            audioStatus = "Capture stopped"
             return
         }
 
@@ -385,7 +473,7 @@ final class TranslatorAppViewModel: ObservableObject {
             Task { @MainActor in
                 vm.incomingLevel = telemetry.rmsLevel
                 if telemetry.isAllZeroStream {
-                    vm.audioStatus = "Только нули — проверьте System Audio Recording в настройках macOS"
+                    vm.audioStatus = "All zeros — check System Audio Recording in macOS Settings"
                 } else {
                     let apps = telemetry.capturedProcessNames.joined(separator: ", ")
                     let dfnSuffix: String
@@ -393,14 +481,14 @@ final class TranslatorAppViewModel: ObservableObject {
                     case .off:
                         dfnSuffix = ""
                     case .warmingUp:
-                        dfnSuffix = " | DFN загрузка..."
+                        dfnSuffix = " | DFN loading..."
                     case .active(let ms):
                         dfnSuffix = String(format: " | DFN %.1fms/40ms", ms)
                     case .failed:
-                        dfnSuffix = " | DFN: ошибка загрузки"
+                        dfnSuffix = " | DFN: load failed"
                     }
                     let duckSuffix = telemetry.isDuckingPassThrough ? " | Ducking" : ""
-                    vm.audioStatus = "Захват: \(apps) (\(Int(telemetry.inputSampleRate)) Hz → 16 kHz)\(dfnSuffix)\(duckSuffix)"
+                    vm.audioStatus = "Capturing: \(apps) (\(Int(telemetry.inputSampleRate)) Hz → 16 kHz)\(dfnSuffix)\(duckSuffix)"
                 }
             }
         }
@@ -418,7 +506,7 @@ final class TranslatorAppViewModel: ObservableObject {
     func sendTestToneToBlackHole() {
         do {
             try virtualMic.playTestChime()
-            audioStatus = "Тон 440 Гц отправлен в BlackHole 2ch"
+            audioStatus = "440 Hz test tone sent to BlackHole 2ch"
         } catch {
             audioStatus = error.localizedDescription
         }
@@ -427,7 +515,7 @@ final class TranslatorAppViewModel: ObservableObject {
     func toggleMicBypass() {
         isMicBypassOn.toggle()
         virtualMic.setLiveMicBypass(isMicBypassOn)
-        audioStatus = isMicBypassOn ? "Bypass ВКЛ (микрофон → BlackHole 2ch)" : "Bypass ВЫКЛ"
+        audioStatus = isMicBypassOn ? "Bypass ON (mic → BlackHole 2ch)" : "Bypass OFF"
     }
 
     // MARK: - Stage 3: Live Subtitles & Speaker Diarization
@@ -439,7 +527,7 @@ final class TranslatorAppViewModel: ObservableObject {
         }
 
         isLoadingAudioModels = true
-        subtitlesStatus = "Подготовка VAD, Parakeet, Diarizer и TranslateGemma..."
+        subtitlesStatus = "Preparing VAD, Parakeet, Diarizer & TranslateGemma..."
 
         do {
             if !isLoaded {
@@ -447,7 +535,7 @@ final class TranslatorAppViewModel: ObservableObject {
             }
             guard isLoaded else {
                 isLoadingAudioModels = false
-                subtitlesStatus = "Сначала загрузите TranslateGemma"
+                subtitlesStatus = "Load TranslateGemma first"
                 return
             }
 
@@ -463,8 +551,8 @@ final class TranslatorAppViewModel: ObservableObject {
                 pipeline.enqueuePCM16k(chunk)
             }
 
-            // Если озвучка уже включена пользователем — лениво поднимаем TTS ДО старта tap,
-            // чтобы Core Audio зарегистрировал процесс приложения и исключил петлю в systemExcludingSelf
+            // If voiceover is already toggled on, lazily start TTS BEFORE starting the tap
+            // so Core Audio registers this app's process and excludes it from systemExcludingSelf
             if isVoiceoverEnabled && !ttsPlayer.isRunning {
                 await setVoiceoverEnabled(true)
             }
@@ -491,6 +579,7 @@ final class TranslatorAppViewModel: ObservableObject {
             )
 
             try await subtitlePipeline.start(
+                targetLanguageCode: targetLanguageCode,
                 enableDiarization: isDiarizationEnabled,
                 enableDraftTranslation: isDraftTranslationEnabled,
                 onStateChange: { [weak self] state in
@@ -521,11 +610,9 @@ final class TranslatorAppViewModel: ObservableObject {
             )
 
             isSubtitlesRunning = true
-            subtitlesStatus = isDiarizationEnabled
-                ? "Субтитры активны (Авто → RU, спикеры ВКЛ)"
-                : "Субтитры активны (Авто → RU)"
+            subtitlesStatus = activeSubtitlesStatus()
         } catch {
-            subtitlesStatus = "Ошибка: \(error.localizedDescription)"
+            subtitlesStatus = "Error: \(error.localizedDescription)"
         }
 
         isLoadingAudioModels = false
@@ -542,7 +629,7 @@ final class TranslatorAppViewModel: ObservableObject {
         subtitlesWindow.viewModel.updateDraft(nil)
         subtitlesWindow.viewModel.speechState = .idle
         isSubtitlesRunning = false
-        subtitlesStatus = "Субтитры остановлены"
+        subtitlesStatus = "Subtitles stopped"
     }
 
     // MARK: - Block 2: Synchronous Voiceover (TTS + Adaptive TimePitch + Core Audio Ducking)
@@ -554,16 +641,16 @@ final class TranslatorAppViewModel: ObservableObject {
         if enabled {
             isLoadingVoiceover = true
             subtitlesWindow.viewModel.isLoadingVoiceover = true
-            ttsStatus = "Загрузка TTS..."
+            ttsStatus = "Loading TTS..."
 
             do {
-                // 1. Сначала запускаем AVAudioEngine озвучки, чтобы Core Audio зарегистрировал наш PID
+                // 1. Start the voiceover AVAudioEngine first so Core Audio registers our PID
                 try await ttsPlayer.start { [weak self] msg in
                     guard let vm = self else { return }
                     Task { @MainActor in vm.ttsStatus = msg }
                 }
 
-                // Если за время загрузки пользователь уже выключил озвучку — откатываемся
+                // Roll back if the user turned off voiceover while TTS was still loading
                 guard voiceoverToggleGeneration == myGen else {
                     await ttsPlayer.stopAndUnload()
                     return
@@ -574,7 +661,7 @@ final class TranslatorAppViewModel: ObservableObject {
                     subtitlesWindow.viewModel.isVoiceoverEnabled = true
                 }
 
-                // 2. Затем переключаем Process Tap в режим mutedWhenTapped + ducking pass-through
+                // 2. Switch Process Tap into mutedWhenTapped + ducking pass-through mode
                 applyDuckingRoutingState()
             } catch {
                 guard voiceoverToggleGeneration == myGen else { return }
@@ -582,7 +669,7 @@ final class TranslatorAppViewModel: ObservableObject {
                 if subtitlesWindow.viewModel.isVoiceoverEnabled != false {
                     subtitlesWindow.viewModel.isVoiceoverEnabled = false
                 }
-                ttsStatus = "Ошибка TTS: \(error.localizedDescription)"
+                ttsStatus = "TTS error: \(error.localizedDescription)"
                 subtitlesWindow.viewModel.lastError = ttsStatus
             }
 
@@ -597,7 +684,7 @@ final class TranslatorAppViewModel: ObservableObject {
             if subtitlesWindow.viewModel.isVoiceoverEnabled != false {
                 subtitlesWindow.viewModel.isVoiceoverEnabled = false
             }
-            // Сначала возвращаем tap в .unmuted, чтобы звук звонка мгновенно пошёл напрямую
+            // Return the tap to .unmuted first so call audio routes directly right away
             try? incomingTap.setDuckingPassThroughEnabled(false)
             await ttsPlayer.stopAndUnload()
             if voiceoverToggleGeneration == myGen {
@@ -612,7 +699,7 @@ final class TranslatorAppViewModel: ObservableObject {
         do {
             try incomingTap.setDuckingPassThroughEnabled(shouldDuckPassThrough)
         } catch {
-            ttsStatus = "Ducking недоступен: \(error.localizedDescription)"
+            ttsStatus = "Ducking unavailable: \(error.localizedDescription)"
             subtitlesWindow.viewModel.lastError = ttsStatus
         }
     }
@@ -620,7 +707,7 @@ final class TranslatorAppViewModel: ObservableObject {
     private func enqueueVoiceoverIfFinal(_ entry: SubtitleEntry) {
         guard isVoiceoverEnabled,
               !entry.isStreaming,
-              entry.sourceLanguageCode != "ru",
+              entry.sourceLanguageCode != entry.targetLanguageCode,
               !entry.translatedText.isEmpty,
               !spokenEntryIDs.contains(entry.id)
         else { return }
@@ -630,7 +717,7 @@ final class TranslatorAppViewModel: ObservableObject {
             spokenEntryIDs.removeAll(keepingCapacity: true)
             spokenEntryIDs.insert(entry.id)
         }
-        ttsPlayer.enqueue(entry.translatedText, language: .ru)
+        ttsPlayer.enqueue(entry.translatedText, languageCode: entry.targetLanguageCode)
     }
 
     // MARK: - Stage 1: HotKey Flow
@@ -655,10 +742,10 @@ final class TranslatorAppViewModel: ObservableObject {
               !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return }
 
-        let dir = TranslationEngine.detectDirection(for: source)
-        hud.viewModel.directionLabel = "\(dir.source.rawValue.uppercased()) → \(dir.target.rawValue.uppercased())"
+        let pair = resolveTextTranslationPair(for: source)
+        hud.viewModel.directionLabel = "\(pair.sourceCode.uppercased()) → \(pair.targetCode.uppercased())"
         hud.viewModel.translatedText = ""
-        hud.viewModel.statusText = isLoaded ? "Перевод..." : "Загрузка модели..."
+        hud.viewModel.statusText = isLoaded ? "Translating..." : "Loading model..."
         hud.viewModel.isStreaming = true
 
         hud.showNearCursor { [weak self] in
@@ -674,7 +761,11 @@ final class TranslatorAppViewModel: ObservableObject {
         }
 
         do {
-            let result = try await engine.translate(source, direction: dir) { [weak self] chunk in
+            let result = try await engine.translate(
+                source,
+                sourceLanguageCode: pair.sourceCode,
+                targetLanguageCode: pair.targetCode
+            ) { [weak self] chunk in
                 guard let viewModel = self else { return }
                 Task { @MainActor in
                     viewModel.hud.viewModel.translatedText += chunk
@@ -684,7 +775,7 @@ final class TranslatorAppViewModel: ObservableObject {
             hud.viewModel.statusText = formatMetrics(result.metrics)
             statusLine = hud.viewModel.statusText
         } catch {
-            hud.viewModel.statusText = "Ошибка: \(error.localizedDescription)"
+            hud.viewModel.statusText = "Error: \(error.localizedDescription)"
         }
         hud.viewModel.isStreaming = false
     }
@@ -697,14 +788,18 @@ final class TranslatorAppViewModel: ObservableObject {
         await ensureModelLoaded()
         guard isLoaded else { return }
 
-        let dir = TranslationEngine.detectDirection(for: source)
+        let pair = resolveTextTranslationPair(for: source)
         do {
-            let result = try await engine.translate(source, direction: dir)
+            let result = try await engine.translate(
+                source,
+                sourceLanguageCode: pair.sourceCode,
+                targetLanguageCode: pair.targetCode
+            )
             guard !Task.isCancelled, !result.text.isEmpty else { return }
             await SelectionBridge.replaceSelection(with: result.text)
-            statusLine = "Заменено: \(formatMetrics(result.metrics))"
+            statusLine = "Replaced: \(formatMetrics(result.metrics))"
         } catch {
-            statusLine = "Ошибка: \(error.localizedDescription)"
+            statusLine = "Error: \(error.localizedDescription)"
         }
     }
 
@@ -714,7 +809,7 @@ final class TranslatorAppViewModel: ObservableObject {
         defer { isBusy = false }
 
         do {
-            statusLine = "Загрузка весов..."
+            statusLine = "Loading weights..."
             try await engine.loadModel { [weak self] fraction in
                 guard let viewModel = self else { return }
                 Task { @MainActor in
@@ -724,14 +819,36 @@ final class TranslatorAppViewModel: ObservableObject {
             downloadProgress = nil
             isLoaded = true
             let mem = await engine.memorySnapshotMB()
-            statusLine = "Готово | RAM: \(mem.active)+\(mem.cache) MB"
+            statusLine = "Ready | RAM: \(mem.active)+\(mem.cache) MB"
         } catch {
-            statusLine = "Ошибка: \(error.localizedDescription)"
+            statusLine = "Error: \(error.localizedDescription)"
         }
     }
 
+    private func resolveTextTranslationPair(for text: String) -> (sourceCode: String, targetCode: String) {
+        let detected = LanguageDetector.detect(
+            for: text,
+            fallbackCode: chatReplyLanguageCode,
+            constrainToParakeet: false
+        )
+        if detected.code == targetLanguageCode {
+            let fallbackReply = (chatReplyLanguageCode != targetLanguageCode)
+                ? chatReplyLanguageCode
+                : (targetLanguageCode == "en" ? "ru" : "en")
+            return (detected.code, fallbackReply)
+        }
+        return (detected.code, targetLanguageCode)
+    }
+
+    private func activeSubtitlesStatus() -> String {
+        let target = targetLanguageCode.uppercased()
+        return isDiarizationEnabled
+            ? "Subtitles active (Auto → \(target), speakers ON)"
+            : "Subtitles active (Auto → \(target))"
+    }
+
     private func formatMetrics(_ m: TranslationMetrics) -> String {
-        "\(m.direction.source.rawValue.uppercased())→\(m.direction.target.rawValue.uppercased()) | " +
+        "\(m.sourceLanguageCode.uppercased())→\(m.targetLanguageCode.uppercased()) | " +
         "TTFT \(m.timeToFirstTokenMs)ms | \(m.totalTimeMs)ms | " +
         "\(String(format: "%.0f", m.tokensPerSecond)) t/s | " +
         "\(m.activeMemoryMB)+\(m.cacheMemoryMB)MB"
