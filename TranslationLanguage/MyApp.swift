@@ -224,12 +224,15 @@ final class TranslatorAppViewModel: ObservableObject {
             guard targetLanguageCode != oldValue else { return }
             UserDefaults.standard.set(targetLanguageCode, forKey: Self.targetLangDefaultsKey)
             if chatReplyLanguageCode == targetLanguageCode {
-                chatReplyLanguageCode = (targetLanguageCode == "en") ? "ru" : "en"
+                chatReplyLanguageCode = (oldValue != targetLanguageCode)
+                    ? oldValue
+                    : (targetLanguageCode == "en" ? "ru" : "en")
             }
             subtitlePipeline.setTargetLanguageCode(targetLanguageCode)
             if subtitlesWindow.viewModel.targetLanguageCode != targetLanguageCode {
                 subtitlesWindow.viewModel.targetLanguageCode = targetLanguageCode
             }
+            subtitlesWindow.viewModel.lastError = ""
             if isSubtitlesRunning {
                 subtitlesStatus = activeSubtitlesStatus()
             }
@@ -239,6 +242,11 @@ final class TranslatorAppViewModel: ObservableObject {
         didSet {
             guard chatReplyLanguageCode != oldValue else { return }
             UserDefaults.standard.set(chatReplyLanguageCode, forKey: Self.replyLangDefaultsKey)
+            if chatReplyLanguageCode == targetLanguageCode {
+                targetLanguageCode = (oldValue != chatReplyLanguageCode)
+                    ? oldValue
+                    : (chatReplyLanguageCode == "en" ? "ru" : "en")
+            }
         }
     }
 

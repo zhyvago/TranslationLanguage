@@ -33,7 +33,7 @@ A native, 100% local macOS menu-bar translator for live calls (Slack, Microsoft 
 
 - **Mac with Apple Silicon** (M1 / M2 / M3 / M4; 16 GB RAM minimum, **24 GB recommended** for running Slack/Teams alongside local models).
 - **macOS 15+** (built with Core Audio Process Tap, `Synchronization.Atomic`, and SwiftUI `onScrollGeometryChange`).
-- **Xcode** (with Swift 6 / macOS SDK matching the project's `MACOSX_DEPLOYMENT_TARGET` in `TranslationLanguage.xcodeproj/project.xcproj`).
+- **Xcode** (with Swift 6 / macOS SDK matching the project's `MACOSX_DEPLOYMENT_TARGET` in `TranslationLanguage.xcodeproj/project.pbxproj`).
 - **Headphones** (strongly recommended for calls to avoid acoustic echo).
 - *(Optional)* **[BlackHole 2ch](https://existential.audio/blackhole/)** if you want to test the virtual microphone test-tone / Bypass controls:
   ```bash
@@ -106,7 +106,7 @@ After launching, look for the **`character.bubble`** icon in the macOS menu bar 
 | `DeepFilterNetDenoiser.swift` | Optional 48 kHz CPU noise suppressor (`libdf.dylib`) with async 8 MB stack warm-up. |
 | `LiveSubtitlePipeline.swift` | Decoupled two-worker pipeline: ANE worker (Silero VAD + rolling Parakeet ASR) and GPU worker (`TranslateGemma 4B` streaming + WeSpeaker diarizer + `LanguageMemory`). |
 | `ClauseCommitAnalyzer.swift` | `WordTiming`-based clause boundary detector and acoustic-midpoint audio buffer trimmer. |
-| `LanguageDetector.swift` | On-device 25-language detector (`NaturalLanguage.NLLanguageRecognizer` + Cyrillic/Greek script fast path). |
+| `LanguageDetector.swift` | On-device language detector (`NaturalLanguage.NLLanguageRecognizer` + Cyrillic/Greek/CJK script fast paths) for 25 speech languages and 29 target/text languages. |
 | `TranslationEngine.swift` | MLX Swift actor wrapping `TranslateGemma 4B` (4-bit / 8-bit) with cooperative cancellation and streaming `onChunk`. |
 | `SpeechSynthesizer.swift` | Lazy-loaded `SpeechSynthesizer` protocol + `SystemSpeechSynthesizer` (`AVSpeechSynthesizer` PCM output). |
 | `AdaptiveTTSPlayer.swift` | FIFO TTS playback queue with `AVAudioUnitTimePitch` adaptive acceleration (`1.0x–1.30x`) and ducking trigger. |

@@ -8,7 +8,7 @@ final class LiveSubtitlesViewModel: ObservableObject {
     @Published var draft: DraftSubtitle?
     @Published private(set) var scrollTrigger = UUID()
     @Published var speechState: LiveSpeechState = .idle
-    @Published var showOriginalEnglish = true
+    @Published var showOriginalText = true
     @Published var enableDraftTranslation = false {
         didSet {
             if enableDraftTranslation != oldValue {
@@ -109,7 +109,7 @@ final class LiveSubtitlesWindowController {
         )
         p.isFloatingPanel = true
         p.level = .floating
-        p.minSize = NSSize(width: 440, height: 150)
+        p.minSize = NSSize(width: 580, height: 150)
         p.titleVisibility = .hidden
         p.titlebarAppearsTransparent = true
         p.standardWindowButton(.closeButton)?.isHidden = true
@@ -272,7 +272,7 @@ private struct LiveSubtitlesView: View {
                         .font(.caption)
                         .foregroundStyle(.white.opacity(0.88))
 
-                    Toggle("Orig.", isOn: $vm.showOriginalEnglish)
+                    Toggle("Orig.", isOn: $vm.showOriginalText)
                         .toggleStyle(.checkbox)
                         .font(.caption)
                         .foregroundStyle(.white.opacity(0.8))
@@ -362,7 +362,7 @@ private struct LiveSubtitlesView: View {
                                         .fixedSize(horizontal: false, vertical: true)
                                         .textSelection(.enabled)
 
-                                    if vm.showOriginalEnglish {
+                                    if vm.showOriginalText {
                                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                                             Text(entry.originalText)
                                                 .font(.system(size: 12))
@@ -406,7 +406,7 @@ private struct LiveSubtitlesView: View {
                                             }
                                         }
 
-                                        if vm.showOriginalEnglish || draft.draftTranslatedText == nil {
+                                        if vm.showOriginalText || draft.draftTranslatedText == nil {
                                             HStack(alignment: .firstTextBaseline, spacing: 6) {
                                                 languageBadge(draftLang, subtle: true)
                                                 Text(draft.originalText)
@@ -470,7 +470,7 @@ private struct LiveSubtitlesView: View {
                             scheduleSmoothScroll(proxy, immediate: true)
                         }
                     }
-                    .onChange(of: vm.showOriginalEnglish) { _, _ in
+                    .onChange(of: vm.showOriginalText) { _, _ in
                         if vm.autoScrollEnabled {
                             scheduleSmoothScroll(proxy, immediate: true)
                         }

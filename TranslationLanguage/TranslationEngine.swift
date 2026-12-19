@@ -6,27 +6,10 @@ import MLXLLM
 import MLXLMCommon
 import Tokenizers
 
-public nonisolated enum TranslationLanguage: String, Sendable, CaseIterable {
-    case en
-    case ru
-
-    public var opposite: TranslationLanguage {
-        self == .en ? .ru : .en
-    }
-}
-
-public nonisolated struct TranslationDirection: Sendable, Equatable {
-    public let source: TranslationLanguage
-    public let target: TranslationLanguage
-
-    public static let enToRu = TranslationDirection(source: .en, target: .ru)
-    public static let ruToEn = TranslationDirection(source: .ru, target: .en)
-}
-
 public nonisolated enum TranslationModelPreset: String, Sendable, CaseIterable {
     /// ~2.6 GB RAM — minimal footprint, optimal for running alongside live calls
     case fast4Bit
-    /// ~4.2 GB RAM — higher EN ⇄ RU nuance accuracy, comfortable on 24 GB Macs
+    /// ~4.2 GB RAM — higher nuance accuracy, comfortable on 24 GB Macs
     case quality8Bit
 
     var configuration: ModelConfiguration {
@@ -40,7 +23,6 @@ public nonisolated enum TranslationModelPreset: String, Sendable, CaseIterable {
 }
 
 public nonisolated struct TranslationMetrics: Sendable {
-    public let direction: TranslationDirection
     public let sourceLanguageCode: String
     public let targetLanguageCode: String
     public let timeToFirstTokenMs: Int
@@ -105,48 +87,6 @@ public actor TranslationEngine {
         Memory.clearCache()
     }
 
-    /// Heuristic for workplace chats: treat text as Russian when Cyrillic makes up >= 15% of letters
-    public nonisolated static func detectDirection(for text: String) -> TranslationDirection {
-        var cyrillicCount = 0
-        var latinCount = 0
-
-        for scalar in text.unicodeScalars {
-            let v = scalar.value
-            if (0x0400...0x04FF).contains(v) || (0x0500...0x052F).contains(v) {
-                cyrillicCount += 1
-            } else if (0x0041...0x005A).contains(v) || (0x0061...0x007A).contains(v) {
-                latinCount += 1
-            }
-        }
-
-        let totalLetters = cyrillicCount + latinCount
-        guard totalLetters > 0 else { return .enToRu }
-
-        let cyrillicRatio = Double(cyrillicCount) / Double(totalLetters)
-        return cyrillicRatio >= 0.15 ? .ruToEn : .enToRu
-    }
-
-    /// Streaming translation with speed and memory metrics (EN ⇄ RU)
-    public func translate(
-        _ rawText: String,
-        direction: TranslationDirection? = nil,
-        maxTokens: Int = 512,
-        onChunk: (@Sendable (String) -> Void)? = nil
-    ) async throws -> (text: String, metrics: TranslationMetrics) {
-        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            throw TranslationEngineError.emptyInput
-        }
-        let resolvedDirection = direction ?? Self.detectDirection(for: trimmed)
-        return try await translate(
-            trimmed,
-            sourceLanguageCode: resolvedDirection.source.rawValue,
-            targetLanguageCode: resolvedDirection.target.rawValue,
-            maxTokens: maxTokens,
-            onChunk: onChunk
-        )
-    }
-
     /// Streaming translation for any ISO 639-1 language pair supported by TranslateGemma
     public func translate(
         _ rawText: String,
@@ -166,10 +106,6 @@ public actor TranslationEngine {
 
         let srcCode = sourceLanguageCode.lowercased()
         let tgtCode = targetLanguageCode.lowercased()
-        let resolvedDirection = TranslationDirection(
-            source: TranslationLanguage(rawValue: srcCode) ?? .en,
-            target: TranslationLanguage(rawValue: tgtCode) ?? .ru
-        )
 
         // TranslateGemma3MessageGenerator expects source_lang_code and target_lang_code in additionalContext
         let userInput = UserInput(
@@ -223,7 +159,6 @@ public actor TranslationEngine {
         let totalMs = elapsedMilliseconds(since: startTime)
         let snapshot = Memory.snapshot()
         let metrics = TranslationMetrics(
-            direction: resolvedDirection,
             sourceLanguageCode: srcCode,
             targetLanguageCode: tgtCode,
             timeToFirstTokenMs: firstTokenMs ?? totalMs,

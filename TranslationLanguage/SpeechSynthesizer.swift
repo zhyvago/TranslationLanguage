@@ -368,9 +368,16 @@ public nonisolated final class SystemSpeechSynthesizer: SpeechSynthesizer, @unch
                             s.cachedVoices[code] = CachedVoice(identifier: best.identifier, label: label)
                             s.activeVoiceLabel = label
                         }
-                    } else {
-                        resolvedVoice = AVSpeechSynthesisVoice(language: Self.defaultLocale(for: code))
+                    } else if let fallback = AVSpeechSynthesisVoice(language: Self.defaultLocale(for: code)) {
+                        resolvedVoice = fallback
                         self.stateLock.withLock { $0.activeVoiceLabel = "\(code.uppercased()) Default" }
+                    } else {
+                        resolvedVoice = nil
+                    }
+
+                    guard let resolvedVoice else {
+                        continuation.resume(throwing: SpeechSynthesizerError.voiceUnavailable(code))
+                        return
                     }
 
                     let utterance = AVSpeechUtterance(string: trimmed)
@@ -437,6 +444,8 @@ public nonisolated final class SystemSpeechSynthesizer: SpeechSynthesizer, @unch
         case "da": return "da-DK"
         case "sv": return "sv-SE"
         case "el": return "el-GR"
+        case "et": return "et-EE"
+        case "sl": return "sl-SI"
         case "ja": return "ja-JP"
         case "ko": return "ko-KR"
         default: return "\(code)-\(code.uppercased())"
@@ -467,23 +476,27 @@ public nonisolated final class SystemSpeechSynthesizer: SpeechSynthesizer, @unch
         case .enhanced: score += 200
         default: score += 100
         }
-        let lowerName = voice.name.lowercased()
+        if voice.voiceTraits.contains(.isNoveltyVoice) {
+            score -= 200
+        }
+        // Match against identifier (always ASCII across all macOS UI locales) as well as display name
+        let voiceKey = "\(voice.identifier) \(voice.name)".lowercased()
         let lowerLang = voice.language.lowercased()
         switch languageCode {
         case "ru":
-            if lowerName.contains("milena") { score += 30 }
-            if lowerName.contains("yuri") { score += 25 }
+            if voiceKey.contains("milena") { score += 30 }
+            if voiceKey.contains("yuri") { score += 25 }
         case "en":
             if lowerLang == "en-us" { score += 20 }
-            if lowerName.contains("samantha") || lowerName.contains("ava") || lowerName.contains("zoe") { score += 30 }
+            if voiceKey.contains("samantha") || voiceKey.contains("ava") || voiceKey.contains("zoe") { score += 30 }
         case "de":
             if lowerLang == "de-de" { score += 20 }
-            if lowerName.contains("anna") || lowerName.contains("markus") { score += 25 }
+            if voiceKey.contains("anna") || voiceKey.contains("markus") { score += 25 }
         case "fr":
             if lowerLang == "fr-fr" { score += 20 }
-            if lowerName.contains("thomas") || lowerName.contains("audrey") { score += 25 }
+            if voiceKey.contains("thomas") || voiceKey.contains("audrey") { score += 25 }
         case "es":
-            if lowerName.contains("monica") || lowerName.contains("paulina") { score += 25 }
+            if voiceKey.contains("monica") || voiceKey.contains("paulina") { score += 25 }
         default:
             break
         }

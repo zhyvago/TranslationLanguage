@@ -107,8 +107,8 @@ public nonisolated enum LanguageDetector {
             return .fromCode(fallbackCode, confidence: 0)
         }
 
-        // 1. Fast script-based check for Cyrillic (RU / UK / BG) and Greek
-        if let scriptLang = detectByScript(text) {
+        // 1. Fast script-based check for Cyrillic (RU / UK / BG), Greek, and (for text) CJK/Hangul
+        if let scriptLang = detectByScript(text, includeCJK: !constrainToParakeet) {
             return scriptLang
         }
 
@@ -119,23 +119,39 @@ public nonisolated enum LanguageDetector {
         recognizer.languageConstraints = constrainToParakeet ? parakeetConstraints : allSupportedConstraints
         recognizer.processString(text)
 
-        let hypotheses = recognizer.languageHypotheses(withMaximum: 3)
-        guard let best = hypotheses.max(by: { $0.value < $1.value }) else {
+        // Aggregate regional variants (e.g. zh-Hans + zh-Hant -> zh) before picking the top language
+        var mergedHypotheses: [String: Double] = [:]
+        for (lang, prob) in recognizer.languageHypotheses(withMaximum: 4) {
+            let code = normalizeISO639_1(lang.rawValue)
+            mergedHypotheses[code, default: 0] += prob
+        }
+        guard let best = mergedHypotheses.max(by: { $0.value < $1.value }) else {
             return .fromCode(fallbackCode, confidence: 0)
         }
 
-        let bestCode = normalizeISO639_1(best.key.rawValue)
+        let bestCode = best.key
         let bestConf = best.value
 
-        // Require high confidence on very short utterances (1–2 words or < 12 chars),
-        // otherwise inherit the speaker's previous language so the badge doesn't flicker on "Okay."
         let minConfidence: Double
-        if words.count <= 2 || text.count < 12 {
-            minConfidence = 0.82
-        } else if words.count <= 4 {
-            minConfidence = 0.62
+        if constrainToParakeet {
+            // Live speech: require high confidence on short fragments (1–2 words or < 12 chars)
+            // so the badge does not flicker on interjections like "Okay."
+            if words.count <= 2 || text.count < 12 {
+                minConfidence = 0.82
+            } else if words.count <= 4 {
+                minConfidence = 0.62
+            } else {
+                minConfidence = 0.48
+            }
         } else {
-            minConfidence = 0.48
+            // Standalone chat/text snippets: avoid sticking to fallbackCode on short foreign phrases
+            if words.count <= 2 || text.count < 12 {
+                minConfidence = 0.55
+            } else if words.count <= 4 {
+                minConfidence = 0.45
+            } else {
+                minConfidence = 0.38
+            }
         }
 
         if bestCode == fallbackCode {
@@ -146,8 +162,9 @@ public nonisolated enum LanguageDetector {
             return .fromCode(bestCode, confidence: bestConf)
         }
 
-        // Keep current fallback if it is also among the top hypotheses with meaningful probability
-        if let fallbackProb = hypotheses.first(where: { normalizeISO639_1($0.key.rawValue) == fallbackCode })?.value,
+        // For live speech, keep current fallback if it is still among the top hypotheses
+        if constrainToParakeet,
+           let fallbackProb = mergedHypotheses[fallbackCode],
            fallbackProb >= 0.18 {
             return .fromCode(fallbackCode, confidence: fallbackProb)
         }
@@ -158,9 +175,12 @@ public nonisolated enum LanguageDetector {
 
     // MARK: - Helpers
 
-    private static func detectByScript(_ text: String) -> DetectedLanguage? {
+    private static func detectByScript(_ text: String, includeCJK: Bool) -> DetectedLanguage? {
         var cyrillic = 0
         var greek = 0
+        var hangul = 0
+        var kana = 0
+        var han = 0
         var latin = 0
         var ukSpecific = 0
         var ruSpecific = 0
@@ -184,13 +204,40 @@ public nonisolated enum LanguageDetector {
                 }
             } else if (0x0370...0x03FF).contains(v) {
                 greek += 1
+            } else if (0xAC00...0xD7AF).contains(v) || (0x1100...0x11FF).contains(v) || (0x3130...0x318F).contains(v) {
+                hangul += 1
+            } else if (0x3040...0x30FF).contains(v) || (0xFF66...0xFF9F).contains(v) {
+                kana += 1
+            } else if (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v) {
+                han += 1
             } else if (0x0041...0x005A).contains(v) || (0x0061...0x007A).contains(v) {
                 latin += 1
             }
         }
 
-        let total = cyrillic + greek + latin
+        let total = cyrillic + greek + hangul + kana + han + latin
         guard total > 0 else { return nil }
+
+        if includeCJK {
+            if hangul > 0 && Double(hangul) / Double(total) >= 0.25 {
+                return .fromCode("ko", confidence: 0.99)
+            }
+            if kana > 0 && Double(kana + han) / Double(total) >= 0.25 {
+                return .fromCode("ja", confidence: 0.99)
+            }
+            if han > 0 && Double(han) / Double(total) >= 0.25 {
+                let recognizer = NLLanguageRecognizer()
+                recognizer.languageConstraints = [.simplifiedChinese, .traditionalChinese, .japanese]
+                recognizer.processString(text)
+                let hyps = recognizer.languageHypotheses(withMaximum: 3)
+                let zhProb = (hyps[.simplifiedChinese] ?? 0) + (hyps[.traditionalChinese] ?? 0)
+                let jaProb = hyps[.japanese] ?? 0
+                if jaProb > zhProb {
+                    return .fromCode("ja", confidence: jaProb)
+                }
+                return .fromCode("zh", confidence: max(zhProb, 0.90))
+            }
+        }
 
         if Double(greek) / Double(total) >= 0.4 {
             return .fromCode("el", confidence: 0.99)
