@@ -332,9 +332,11 @@ private nonisolated final class SpeakerDiarizerWorker: @unchecked Sendable {
     private var lastSpeaker: (label: String, index: Int)?
     private var lastSpeakerAt: Date = .distantPast
 
-    // Короче 1.0 сек (16_000 сэмплов @ 16 кГц) эмбеддинги шумные — наследуем последнего спикера
-    private let minDiarizationSamples = 16_000
-    private let inheritWindowSeconds: TimeInterval = 5.0
+    // После обрезки тишины: короче 0.70 сек (11_200 сэмплов @ 16 кГц) эмбеддинги шумные — наследуем активного
+    private let minDiarizationSamples = 11_200
+    // Клаузы короче 3.0 сек (48_000 сэмплов) идут через прямой loop-padded WeSpeaker embedding без 10-сек zero-padding
+    private let directEmbeddingMaxSamples = 48_000
+    private let inheritWindowSeconds: TimeInterval = 2.5
 
     var isLoaded: Bool {
         queue.sync { diarizer != nil }
@@ -345,8 +347,17 @@ private nonisolated final class SpeakerDiarizerWorker: @unchecked Sendable {
         let models = try await DiarizerModels.downloadIfNeeded()
         queue.sync {
             if self.diarizer == nil {
-                // Дефолтный порог clusteringThreshold = 0.7 (оптимальный баланс для звонков)
-                let manager = DiarizerManager()
+                // В FluidAudio DiarizerManager умножает clusteringThreshold на 1.2 для speakerThreshold:
+                // 0.7 * 1.2 = 0.84 было слишком мягко и схлопывало разных спикеров на коротких клаузах (1–3 сек).
+                // 0.52 * 1.2 = 0.624 (≈ штатный порог SpeakerManager 0.65), embeddingThreshold = 0.416.
+                let config = DiarizerConfig(
+                    clusteringThreshold: 0.52,
+                    minSpeechDuration: 0.55,
+                    minEmbeddingUpdateDuration: 1.2,
+                    minSilenceGap: 0.4,
+                    minActiveFramesCount: 8.0
+                )
+                let manager = DiarizerManager(config: config)
                 manager.initialize(models: models)
                 self.diarizer = manager
             }
@@ -389,8 +400,11 @@ private nonisolated final class SpeakerDiarizerWorker: @unchecked Sendable {
     private func identifySpeakerSync(in segment: [Float]) -> SpeakerMatch? {
         guard let diarizer else { return nil }
 
+        // Срезаем тишину по краям (pre-roll / паузы), чтобы WeSpeaker не размывал эмбеддинг тишиной
+        let voiced = Self.trimEdgeSilence(segment)
+
         // Короткая реплика ("Okay", "Yes") -> не засоряем базу спикеров, наследуем активного
-        if segment.count < minDiarizationSamples {
+        if voiced.count < minDiarizationSamples {
             if let last = lastSpeaker, Date().timeIntervalSince(lastSpeakerAt) <= inheritWindowSeconds {
                 return SpeakerMatch(label: last.label, index: last.index, elapsedMs: 0)
             }
@@ -399,17 +413,33 @@ private nonisolated final class SpeakerDiarizerWorker: @unchecked Sendable {
 
         let start = ContinuousClock.now
         do {
-            let result = try diarizer.performCompleteDiarization(segment)
-            let elapsedMs = Self.elapsedMs(since: start)
+            var dominantRawId: String?
 
-            // Выбираем доминирующего спикера по суммарной длительности внутри сегмента
-            var durationByRawId: [String: Float] = [:]
-            for seg in result.segments {
-                let dur = max(0, seg.endTimeSeconds - seg.startTimeSeconds)
-                durationByRawId[seg.speakerId, default: 0] += dur
+            if voiced.count <= directEmbeddingMaxSamples {
+                // Короткая одиночная клауза (0.7–3.0 сек): extractSpeakerEmbedding делает loop-padding
+                // вместо 10-сек zero-padding в performCompleteDiarization — эмбеддинг заметно точнее и быстрее
+                dominantRawId = try assignViaDirectEmbedding(voiced, diarizer: diarizer)
+            } else {
+                // Длинный сегмент (> 3.0 сек, возможна смена спикера внутри): полный прогон Pyannote + WeSpeaker
+                let result = try diarizer.performCompleteDiarization(voiced)
+                var durationByRawId: [String: Float] = [:]
+                for seg in result.segments {
+                    let dur = max(0, seg.endTimeSeconds - seg.startTimeSeconds)
+                    durationByRawId[seg.speakerId, default: 0] += dur
+                }
+                dominantRawId = durationByRawId.max(by: { $0.value < $1.value })?.key
+
+                if dominantRawId == nil {
+                    dominantRawId = try assignViaDirectEmbedding(
+                        Array(voiced.prefix(160_000)),
+                        diarizer: diarizer
+                    )
+                }
             }
 
-            guard let dominantRawId = durationByRawId.max(by: { $0.value < $1.value })?.key else {
+            let elapsedMs = Self.elapsedMs(since: start)
+
+            guard let rawId = dominantRawId, !rawId.isEmpty else {
                 if let last = lastSpeaker, Date().timeIntervalSince(lastSpeakerAt) <= inheritWindowSeconds {
                     return SpeakerMatch(label: last.label, index: last.index, elapsedMs: elapsedMs)
                 }
@@ -417,11 +447,11 @@ private nonisolated final class SpeakerDiarizerWorker: @unchecked Sendable {
             }
 
             let index: Int
-            if let existing = rawIdToIndex[dominantRawId] {
+            if let existing = rawIdToIndex[rawId] {
                 index = existing
             } else {
                 index = nextSpeakerIndex
-                rawIdToIndex[dominantRawId] = index
+                rawIdToIndex[rawId] = index
                 nextSpeakerIndex += 1
             }
 
@@ -433,6 +463,37 @@ private nonisolated final class SpeakerDiarizerWorker: @unchecked Sendable {
             // Ошибка диаризации на отдельном куске не должна ломать субтитры
             return nil
         }
+    }
+
+    private func assignViaDirectEmbedding(_ audio: [Float], diarizer: DiarizerManager) throws -> String? {
+        let embedding = try diarizer.extractSpeakerEmbedding(from: audio)
+        guard diarizer.validateEmbedding(embedding) else { return nil }
+        let durationSec = Float(audio.count) / 16_000.0
+        return diarizer.speakerManager.assignSpeaker(
+            embedding,
+            speechDuration: durationSec
+        )?.id
+    }
+
+    private static func trimEdgeSilence(_ samples: [Float]) -> [Float] {
+        guard !samples.isEmpty else { return [] }
+        let threshold: Float = 0.004
+        let margin = 480 // 30 мс @ 16 кГц
+
+        var first = 0
+        while first < samples.count && abs(samples[first]) < threshold {
+            first += 1
+        }
+        guard first < samples.count else { return [] }
+
+        var last = samples.count - 1
+        while last > first && abs(samples[last]) < threshold {
+            last -= 1
+        }
+
+        let start = max(0, first - margin)
+        let end = min(samples.count - 1, last + margin)
+        return Array(samples[start...end])
     }
 
     private static func elapsedMs(since start: ContinuousClock.Instant) -> Int {
