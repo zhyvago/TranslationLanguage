@@ -61,7 +61,6 @@
           "path": "ThirdParty/DeepFilterNet/libdf.dylib",
           "target-membership": [
             "TranslationLanguage/frameworks",
-            "TranslationLanguage/frameworks",
             { "build-phase": "TranslationLanguage/copy/Embed Libraries", "code-sign-on-copy": true },
           ],
         },

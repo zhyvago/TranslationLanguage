@@ -108,23 +108,34 @@ public nonisolated final class FloatRingBuffer: @unchecked Sendable {
 
 @available(macOS 14.2, *)
 public nonisolated final class IncomingCallTap: @unchecked Sendable {
+    public nonisolated enum DenoiserTelemetry: Sendable, Equatable {
+        case off
+        case warmingUp
+        case active(ms: Double)
+        case failed
+    }
+
     public struct Telemetry: Sendable {
         public let rmsLevel: Float       // 0.0 ... 1.0 для индикатора в UI
         public let isAllZeroStream: Bool // true -> тишина или отказано в разрешении macOS
         public let inputSampleRate: Double
         public let capturedProcessNames: [String]
-        public let denoiserMs: Double?   // Время обработки 40 мс чанка шумодавом (nil если выключен)
+        public let denoiserState: DenoiserTelemetry
     }
 
     private nonisolated struct DenoiserSlot: Sendable {
         var denoiser: (any AudioDenoiser)?
         var enabled: Bool = false
+        var needsConverterReset: Bool = false
     }
 
     /// Вызывается на фоновой очереди с готовыми сэмплами 16 kHz mono Float32 (для Stage 3 VAD/STT)
     public var onPCM16kChunk: (@Sendable ([Float]) -> Void)?
     /// Вызывается ~25 раз/сек с уровнем сигнала для UI
     public var onTelemetry: (@Sendable (Telemetry) -> Void)?
+
+    private static let controlQueueKey = DispatchSpecificKey<UInt8>()
+    private static let drainQueueKey = DispatchSpecificKey<UInt8>()
 
     private let controlQueue = DispatchQueue(label: "com.synctranslator.tap.control", qos: .userInitiated)
     private let ioQueue = DispatchQueue(label: "com.synctranslator.tap.io", qos: .userInteractive)
@@ -147,28 +158,41 @@ public nonisolated final class IncomingCallTap: @unchecked Sendable {
     private let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
     private var capturedNames: [String] = []
     private var consecutiveZeroTicks = 0
+    private var lastNormalizedLevel: Float = 0
 
-    public init() {}
+    public init() {
+        controlQueue.setSpecific(key: Self.controlQueueKey, value: 1)
+        drainQueue.setSpecific(key: Self.drainQueueKey, value: 1)
+    }
 
     deinit {
         stop()
     }
 
     public func setDenoiser(_ denoiser: (any AudioDenoiser)?) {
-        let previous = denoiserLock.withLock { slot -> (any AudioDenoiser)? in
+        let (previous, shouldWarmUp) = denoiserLock.withLock { slot -> ((any AudioDenoiser)?, Bool) in
             let old = slot.denoiser
             slot.denoiser = denoiser
-            return old
+            slot.needsConverterReset = true
+            return (old, slot.enabled)
         }
         previous?.reset()
+        if shouldWarmUp {
+            denoiser?.prepareAsync()
+        }
     }
 
     public func setDenoiserEnabled(_ enabled: Bool) {
         let denoiser = denoiserLock.withLock { slot -> (any AudioDenoiser)? in
-            slot.enabled = enabled
+            if slot.enabled != enabled {
+                slot.enabled = enabled
+                slot.needsConverterReset = true
+            }
             return slot.denoiser
         }
-        if !enabled {
+        if enabled {
+            denoiser?.prepareAsync()
+        } else {
             denoiser?.reset()
         }
     }
@@ -236,12 +260,21 @@ public nonisolated final class IncomingCallTap: @unchecked Sendable {
                 stopLocked()
                 throw IncomingCallTapError.invalidTapFormat
             }
+            let needs48kResample = abs(tapSampleRate - 48_000) > 1.0
+            let convTo48: AVAudioConverter?
+            if needs48kResample {
+                guard let c = AVAudioConverter(from: srcFormat, to: format48k) else {
+                    stopLocked()
+                    throw IncomingCallTapError.invalidTapFormat
+                }
+                convTo48 = c
+            } else {
+                convTo48 = nil
+            }
             self.sourceFormat = srcFormat
             self.converterTo16k = conv16
             self.converter48kTo16k = conv48To16
-            self.converterTo48k = abs(tapSampleRate - 48_000) > 1.0
-                ? AVAudioConverter(from: srcFormat, to: format48k)
-                : nil
+            self.converterTo48k = convTo48
 
             let aggregateDescription: [String: Any] = [
                 kAudioAggregateDeviceNameKey: "SyncTranslator Tap Aggregate",
@@ -271,6 +304,12 @@ public nonisolated final class IncomingCallTap: @unchecked Sendable {
 
             ringBuffer.reset()
             consecutiveZeroTicks = 0
+            lastNormalizedLevel = 0
+
+            let (activeDenoiser, denoiserEnabled) = denoiserLock.withLock { ($0.denoiser, $0.enabled) }
+            if denoiserEnabled {
+                activeDenoiser?.prepareAsync()
+            }
 
             let ring = self.ringBuffer
             var newProcID: AudioDeviceIOProcID?
@@ -315,8 +354,12 @@ public nonisolated final class IncomingCallTap: @unchecked Sendable {
     }
 
     public func stop() {
-        controlQueue.sync {
+        if DispatchQueue.getSpecific(key: Self.controlQueueKey) != nil {
             stopLocked()
+        } else {
+            controlQueue.sync {
+                stopLocked()
+            }
         }
     }
 
@@ -345,10 +388,20 @@ public nonisolated final class IncomingCallTap: @unchecked Sendable {
         }
         consecutiveZeroTicks = hasNonZero ? 0 : (consecutiveZeroTicks + 1)
 
-        let (denoiser, denoiserEnabled) = denoiserLock.withLock { ($0.denoiser, $0.enabled) }
+        let (denoiser, denoiserEnabled, shouldResetConverters) = denoiserLock.withLock { slot -> ((any AudioDenoiser)?, Bool, Bool) in
+            let resetFlag = slot.needsConverterReset
+            slot.needsConverterReset = false
+            return (slot.denoiser, slot.enabled, resetFlag)
+        }
 
-        var denoiserMs: Double? = nil
-        let meterSamples: [Float]
+        if shouldResetConverters {
+            converterTo16k?.reset()
+            converterTo48k?.reset()
+            converter48kTo16k?.reset()
+        }
+
+        let denoiserState: DenoiserTelemetry
+        let meterSamples: [Float]?
         let pcm16k: [Float]?
 
         if denoiserEnabled, let denoiser {
@@ -360,41 +413,67 @@ public nonisolated final class IncomingCallTap: @unchecked Sendable {
             }
 
             let t0 = ContinuousClock.now
-            let cleaned48k = denoiser.process48k(input48k)
+            let result = denoiser.process48k(input48k)
             let dt = ContinuousClock.now - t0
-            denoiserMs = (Double(dt.components.seconds) + Double(dt.components.attoseconds) / 1e18) * 1000.0
+            let elapsedMs = (Double(dt.components.seconds) + Double(dt.components.attoseconds) / 1e18) * 1000.0
 
-            meterSamples = cleaned48k.isEmpty ? rawSamples : cleaned48k
-            if !cleaned48k.isEmpty, let conv48To16 = converter48kTo16k {
-                pcm16k = resample(cleaned48k, from: format48k, to: targetFormat, using: conv48To16)
-            } else {
-                pcm16k = nil
+            switch result {
+            case .warmingUp:
+                denoiserState = .warmingUp
+                meterSamples = rawSamples
+                pcm16k = resampleRawTo16k(rawSamples)
+
+            case .failed:
+                denoiserState = .failed
+                meterSamples = rawSamples
+                pcm16k = resampleRawTo16k(rawSamples)
+
+            case .processed(let cleaned48k):
+                denoiserState = .active(ms: elapsedMs)
+                if !cleaned48k.isEmpty {
+                    meterSamples = cleaned48k
+                    pcm16k = converter48kTo16k.flatMap {
+                        resample(cleaned48k, from: format48k, to: targetFormat, using: $0)
+                    }
+                } else {
+                    // Накоплено < 480 сэмплов (< 10 мс): не прыгаем индикатором на сырой шум
+                    meterSamples = nil
+                    pcm16k = nil
+                }
             }
         } else {
+            denoiserState = .off
             meterSamples = rawSamples
-            if let srcFmt = sourceFormat, let conv16 = converterTo16k {
-                pcm16k = resample(rawSamples, from: srcFmt, to: targetFormat, using: conv16)
-            } else {
-                pcm16k = nil
-            }
+            pcm16k = resampleRawTo16k(rawSamples)
         }
 
-        var sumSquares: Float = 0
-        for s in meterSamples { sumSquares += s * s }
-        let rms = sqrt(sumSquares / Float(max(1, meterSamples.count)))
-        let normalizedLevel = min(1.0, rms * 6.0)
+        let normalizedLevel: Float
+        if let meterSamples, !meterSamples.isEmpty {
+            var sumSquares: Float = 0
+            for s in meterSamples { sumSquares += s * s }
+            let rms = sqrt(sumSquares / Float(meterSamples.count))
+            normalizedLevel = min(1.0, rms * 6.0)
+            lastNormalizedLevel = normalizedLevel
+        } else {
+            normalizedLevel = lastNormalizedLevel
+        }
 
         onTelemetry?(Telemetry(
             rmsLevel: normalizedLevel,
             isAllZeroStream: consecutiveZeroTicks > 50,
             inputSampleRate: inputSampleRate,
             capturedProcessNames: capturedNames,
-            denoiserMs: denoiserMs
+            denoiserState: denoiserState
         ))
 
         if let pcm16k, !pcm16k.isEmpty {
             onPCM16kChunk?(pcm16k)
         }
+    }
+
+    private func resampleRawTo16k(_ rawSamples: [Float]) -> [Float]? {
+        guard let srcFmt = sourceFormat, let conv16 = converterTo16k else { return nil }
+        return resample(rawSamples, from: srcFmt, to: targetFormat, using: conv16)
     }
 
     private func resample(
@@ -447,7 +526,9 @@ public nonisolated final class IncomingCallTap: @unchecked Sendable {
     private func stopLocked() {
         drainTimer?.cancel()
         drainTimer = nil
-        drainQueue.sync {}
+        if DispatchQueue.getSpecific(key: Self.drainQueueKey) == nil {
+            drainQueue.sync {}
+        }
 
         if aggregateDeviceID != AudioObjectID(kAudioObjectUnknown), let procID = ioProcID {
             AudioDeviceStop(aggregateDeviceID, procID)
@@ -466,6 +547,7 @@ public nonisolated final class IncomingCallTap: @unchecked Sendable {
         }
 
         ringBuffer.reset()
+        lastNormalizedLevel = 0
         converterTo16k = nil
         converterTo48k = nil
         converter48kTo16k = nil

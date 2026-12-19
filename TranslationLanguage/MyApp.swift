@@ -269,7 +269,17 @@ final class TranslatorAppViewModel: ObservableObject {
                     vm.audioStatus = "Только нули — проверьте System Audio Recording в настройках macOS"
                 } else {
                     let apps = telemetry.capturedProcessNames.joined(separator: ", ")
-                    let dfnSuffix = telemetry.denoiserMs.map { String(format: " | DFN %.1fms/40ms", $0) } ?? ""
+                    let dfnSuffix: String
+                    switch telemetry.denoiserState {
+                    case .off:
+                        dfnSuffix = ""
+                    case .warmingUp:
+                        dfnSuffix = " | DFN загрузка..."
+                    case .active(let ms):
+                        dfnSuffix = String(format: " | DFN %.1fms/40ms", ms)
+                    case .failed:
+                        dfnSuffix = " | DFN: ошибка загрузки"
+                    }
                     vm.audioStatus = "Захват: \(apps) (\(Int(telemetry.inputSampleRate)) Hz → 16 kHz)\(dfnSuffix)"
                 }
             }
