@@ -2,32 +2,32 @@ import FluidAudio
 import Foundation
 
 public nonisolated struct ClauseSplitDecision: Sendable, Equatable {
-    /// Зафиксированная часть текста, готовая к отправке в перевод (nil — пока копим черновик)
+    /// Finalized text clause ready to be sent for translation (nil while still buffering draft)
     public let committedText: String?
-    /// Сколько сэмплов (16 кГц) отрезать от начала speechBuffer вместе с зафиксированной клаузой
+    /// Number of 16 kHz samples to slice from the front of speechBuffer for the committed clause
     public let cutSampleIndex: Int
-    /// Оставшийся «хвост» текста, который остаётся в сером черновике
+    /// Remaining tail text that stays in the live grey draft
     public let remainingDraftText: String
 }
 
-/// Анализирует потоковый результат Parakeet (текст + WordTiming) и решает,
-/// какую завершённую клаузу зафиксировать и в какой точно точке подрезать аудио-буфер.
+/// Analyzes streaming Parakeet output (text + WordTiming) to decide
+/// which completed clause to commit and the exact sample index to trim the audio buffer.
 public nonisolated enum ClauseCommitAnalyzer {
     public struct Config: Sendable {
         public let sampleRate: Int
-        /// Минимум слов для фиксации по завершённому предложению (. ? !)
+        /// Minimum words required to commit on a hard sentence boundary (. ? !)
         public let hardSentenceMinWords: Int
-        /// Минимум слов для фиксации по мягкой границе (, ; : —)
+        /// Minimum words required to commit on a soft clause boundary (, ; : —)
         public let softClauseMinWords: Int
-        /// Порог длительности клаузы (сек), после которого разрешаем фиксацию по запятой от 4 слов
+        /// Clause duration threshold (seconds) after which a comma commit is allowed from 4 words
         public let softClauseMinSeconds: TimeInterval
-        /// Акустическая микропауза после финальной точки в конце буфера (сек)
+        /// Acoustic micro-pause after a trailing period at the end of the buffer (seconds)
         public let trailingPauseAfterSentenceSeconds: TimeInterval
-        /// Жёсткий лимит буфера без знаков препинания (сэмплы @ 16 кГц) — принудительно режем по границе слов
+        /// Hard buffer cap without punctuation (samples @ 16 kHz) — force-commit at a word boundary
         public let forceCommitSamples: Int
-        /// Сколько последних слов оставляем в хвосте при принудительной фиксации длинного монолога
+        /// Number of trailing words kept in the tail buffer on a forced monologue commit
         public let forceCommitKeepTailWords: Int
-        /// Минимальный срез буфера (сэмплы), чтобы избежать нулевых/вырожденных подрезок
+        /// Minimum buffer slice (samples) to prevent zero-length or degenerate cuts
         public let minCutSamples: Int
 
         public static let `default` = Config(
@@ -36,9 +36,9 @@ public nonisolated enum ClauseCommitAnalyzer {
             softClauseMinWords: 6,
             softClauseMinSeconds: 2.2,
             trailingPauseAfterSentenceSeconds: 0.25,
-            forceCommitSamples: 80_000, // 5.0 сек
+            forceCommitSamples: 80_000, // 5.0 sec
             forceCommitKeepTailWords: 2,
-            minCutSamples: 1_600        // 100 мс
+            minCutSamples: 1_600        // 100 ms
         )
     }
 
@@ -63,7 +63,7 @@ public nonisolated enum ClauseCommitAnalyzer {
             )
         }
 
-        // На VAD speechEnd или остановке пайплайна всегда фиксируем весь буфер целиком
+        // Always commit the entire buffer on VAD speechEnd or pipeline stop
         if isFinalFlush {
             return ClauseSplitDecision(
                 committedText: cleanedFull,
@@ -76,7 +76,7 @@ public nonisolated enum ClauseCommitAnalyzer {
         let bufferDuration = Double(bufferSampleCount) / Double(config.sampleRate)
 
         guard !words.isEmpty else {
-            // Запасной путь, если модель не вернула таймстемпы: фиксируем только по жёсткому лимиту
+            // Fallback when model returns no timestamps: commit only at the hard cap
             if bufferSampleCount >= config.forceCommitSamples + 16_000 {
                 let overlapSamples = min(2_400, bufferSampleCount)
                 return ClauseSplitDecision(
@@ -92,8 +92,8 @@ public nonisolated enum ClauseCommitAnalyzer {
             )
         }
 
-        // 1. Внутренняя граница предложения (. ? !), за которой уже есть >= 1 слово хвоста
-        //    (защита от мерцающей точки на самом обрыве буфера)
+        // 1. Interior sentence boundary (. ? !) followed by >= 1 trailing word
+        //    (guards against unstable trailing punctuation at the live buffer edge)
         if words.count >= config.hardSentenceMinWords + 1 {
             for idx in stride(from: words.count - 2, through: config.hardSentenceMinWords - 1, by: -1) {
                 if isHardSentenceBoundary(words[idx].word) {
@@ -107,7 +107,7 @@ public nonisolated enum ClauseCommitAnalyzer {
             }
         }
 
-        // 2. Точка в самом конце буфера + реальная акустическая микропауза (>= 250 мс тишины после слова)
+        // 2. Trailing sentence punctuation followed by a real acoustic micro-pause (>= 250 ms silence)
         if words.count >= config.hardSentenceMinWords,
            let lastWord = words.last,
            isHardSentenceBoundary(lastWord.word),
@@ -124,8 +124,8 @@ public nonisolated enum ClauseCommitAnalyzer {
             }
         }
 
-        // 3. Внутренняя мягкая граница (, ; : —) при достаточной длине клаузы,
-        //    чтобы не дробить фразы на бессмысленные обрывки вроде "Well,"
+        // 3. Interior soft clause boundary (, ; : —) once long enough,
+        //    avoiding tiny fragments like "Well," that translate poorly
         if words.count >= 5 {
             for idx in stride(from: words.count - 2, through: 3, by: -1) {
                 guard isSoftClauseBoundary(words[idx].word) else { continue }
@@ -143,8 +143,8 @@ public nonisolated enum ClauseCommitAnalyzer {
             }
         }
 
-        // 4. Принудительная фиксация длинного монолога без пауз и пунктуации (~5 сек):
-        //    отрезаем всё, кроме последних 2 слов в хвосте
+        // 4. Forced commit for long unpunctuated monologues (~5 sec):
+        //    commit everything except the last 2 trailing words
         if bufferSampleCount >= config.forceCommitSamples,
            words.count >= config.forceCommitKeepTailWords + 3 {
             let commitEndIdx = words.count - config.forceCommitKeepTailWords - 1
@@ -173,8 +173,8 @@ public nonisolated enum ClauseCommitAnalyzer {
     ) -> ClauseSplitDecision {
         let committedEnd = words[commitEndIdx].endTime
         let nextStart = words[commitEndIdx + 1].startTime
-        // Середина между концом зафиксированного слова и началом следующего —
-        // минимальный артефакт и при паузе, и при плотной коартикуляции
+        // Midpoint between the end of the committed word and the start of the next word —
+        // minimizes boundary artifacts for both gapped and tightly coarticulated speech
         let cutTime = max(0, (committedEnd + nextStart) * 0.5)
         let cutSample = min(max(0, Int(cutTime * Double(config.sampleRate))), bufferSampleCount)
 
@@ -203,7 +203,7 @@ public nonisolated enum ClauseCommitAnalyzer {
         if last == "." {
             let lower = trimmed.lowercased()
             if abbreviations.contains(lower) { return false }
-            // Исключаем инициалы вроде "A." или "J."
+            // Exclude initials like "A." or "J."
             if trimmed.count <= 2 { return false }
         }
         return true

@@ -5,9 +5,9 @@ import Synchronization
 import os
 
 public nonisolated enum TapCaptureMode: Sendable, Equatable {
-    /// Точечный захват только процессов Slack и Microsoft Teams
+    /// Targeted capture of Slack and Microsoft Teams processes only
     case slackAndTeamsOnly
-    /// Захват всего системного звука кроме самого приложения (резерв, если звонок в браузере)
+    /// Capture all system audio except this app (fallback when calls run in a browser)
     case systemExcludingSelf
 }
 
@@ -31,7 +31,7 @@ public nonisolated enum IncomingCallTapError: LocalizedError {
     }
 }
 
-/// Lock-free SPSC кольцевой буфер для real-time IOProc (один писатель — один читатель, без блокировок и аллокаций).
+/// Lock-free SPSC ring buffer for real-time IOProc (single producer, single consumer, zero locks or allocations).
 public nonisolated final class FloatRingBuffer: @unchecked Sendable {
     private let storage: UnsafeMutablePointer<Float>
     private let capacity: Int
@@ -77,7 +77,7 @@ public nonisolated final class FloatRingBuffer: @unchecked Sendable {
         writePos.store(w &+ UInt64(toWrite), ordering: .releasing)
     }
 
-    /// Zero-allocation моно-даунмикс двух каналов (interleaved или non-interleaved) за один проход в IOProc.
+    /// Zero-allocation mono downmix of two channels (interleaved or non-interleaved) in a single pass inside IOProc.
     public func writeDownmixed(
         left: UnsafePointer<Float>,
         right: UnsafePointer<Float>,
@@ -193,19 +193,19 @@ public nonisolated final class FloatRingBuffer: @unchecked Sendable {
     }
 }
 
-/// Lock-free контроллер плавной огибающей audio ducking для real-time IOProc.
+/// Lock-free smooth audio ducking envelope controller for real-time IOProc.
 private nonisolated final class DuckingEnvelopeController: @unchecked Sendable {
     private let activeFlag = Atomic<Bool>(false)
-    private let duckGainBits = Atomic<UInt32>(Float(0.1778).bitPattern) // ~ -15 дБ по умолчанию
+    private let duckGainBits = Atomic<UInt32>(Float(0.1778).bitPattern) // ~ -15 dB default
 
-    // Мутируется строго внутри одного real-time потока IOProc
+    // Mutated strictly inside the single real-time IOProc thread
     private var currentGain: Float = 1.0
     private var attackAlpha: Float = 0.0006
     private var releaseAlpha: Float = 0.00006
 
     func configure(sampleRate: Double) {
         let sr = max(8_000.0, sampleRate)
-        // Быстрая мягкая атака ~35 мс (уступаем TTS), плавное восстановление ~350 мс (без «пампинга» между клаузами)
+        // Fast smooth attack (~35 ms to yield to TTS), gentle release (~350 ms to avoid pumping between clauses)
         attackAlpha = Float(1.0 - exp(-1.0 / (0.035 * sr)))
         releaseAlpha = Float(1.0 - exp(-1.0 / (0.350 * sr)))
         currentGain = 1.0
@@ -247,8 +247,8 @@ public nonisolated final class IncomingCallTap: @unchecked Sendable {
     }
 
     public struct Telemetry: Sendable {
-        public let rmsLevel: Float       // 0.0 ... 1.0 для индикатора в UI
-        public let isAllZeroStream: Bool // true -> тишина или отказано в разрешении macOS
+        public let rmsLevel: Float       // 0.0 ... 1.0 for UI level meter
+        public let isAllZeroStream: Bool // true -> silence or macOS permission denied
         public let inputSampleRate: Double
         public let capturedProcessNames: [String]
         public let denoiserState: DenoiserTelemetry
@@ -261,11 +261,11 @@ public nonisolated final class IncomingCallTap: @unchecked Sendable {
         var needsConverterReset: Bool = false
     }
 
-    /// Вызывается на фоновой очереди с готовыми сэмплами 16 kHz mono Float32 (для Stage 3 VAD/STT)
+    /// Invoked on a background queue with 16 kHz mono Float32 PCM chunks (for Stage 3 VAD/STT)
     public var onPCM16kChunk: (@Sendable ([Float]) -> Void)?
-    /// Вызывается ~25 раз/сек с уровнем сигнала для UI
+    /// Invoked ~25 times/sec with signal level and telemetry for UI
     public var onTelemetry: (@Sendable (Telemetry) -> Void)?
-    /// Вызывается при смене системного устройства вывода (наушники / AirPods), чтобы перезапустить и TTS-выход
+    /// Invoked when the system default output device changes (headphones / AirPods) so TTS output can also restart
     public var onOutputDeviceChanged: (@Sendable () -> Void)?
 
     private static let controlQueueKey = DispatchSpecificKey<UInt8>()
@@ -275,7 +275,7 @@ public nonisolated final class IncomingCallTap: @unchecked Sendable {
     private let ioQueue = DispatchQueue(label: "com.synctranslator.tap.io", qos: .userInteractive)
     private let drainQueue = DispatchQueue(label: "com.synctranslator.tap.drain", qos: .userInitiated)
 
-    // ~2.7 сек запаса на 48 кГц (степень двойки для lock-free SPSC)
+    // ~2.7 sec headroom at 48 kHz (power of two for lock-free SPSC)
     private let ringBuffer = FloatRingBuffer(capacity: 131_072)
     private let denoiserLock = OSAllocatedUnfairLock(initialState: DenoiserSlot())
     private let duckingEnvelope = DuckingEnvelopeController()
@@ -339,19 +339,19 @@ public nonisolated final class IncomingCallTap: @unchecked Sendable {
         }
     }
 
-    /// Включает/выключает приглушение оригинала во время реплики TTS (lock-free, безопасно из любого потока).
+    /// Enables/disables attenuating original call audio while TTS is speaking (lock-free, thread-safe).
     public func setDuckingActive(_ active: Bool) {
         duckingEnvelope.setActive(active)
     }
 
-    /// Сила приглушения оригинального звонка в дБ (например, 12, 15 или 18 дБ).
+    /// Attenuation depth for original call audio in dB (e.g., 12, 15, or 18 dB).
     public func setDuckingAttenuationDb(_ db: Float) {
         duckingEnvelope.setAttenuationDb(db)
     }
 
-    /// Переключает режим маршрутизации Core Audio Process Tap:
-    /// - false: muteBehavior = .unmuted (безопасный режим без озвучки)
-    /// - true: muteBehavior = .mutedWhenTapped + стерео pass-through в наушники с плавным ducking
+    /// Switches Core Audio Process Tap routing mode:
+    /// - false: muteBehavior = .unmuted (safe mode when voiceover is off)
+    /// - true: muteBehavior = .mutedWhenTapped + stereo pass-through to headphones with smooth ducking
     public func setDuckingPassThroughEnabled(_ enabled: Bool) throws {
         try controlQueue.sync {
             guard duckingPassThroughEnabled != enabled else { return }
@@ -389,7 +389,7 @@ public nonisolated final class IncomingCallTap: @unchecked Sendable {
         }
     }
 
-    // MARK: - Private Core Audio Lifecycle (вызываются строго на controlQueue)
+    // MARK: - Private Core Audio Lifecycle (must be called strictly on controlQueue)
 
     private func startLocked(mode: TapCaptureMode, enableDuckingPassThrough: Bool) throws {
         stopLocked()
@@ -596,7 +596,7 @@ public nonisolated final class IncomingCallTap: @unchecked Sendable {
             inStride = channels
         }
 
-        // 1. Всегда отправляем НЕприглушённый моно-сигнал в ringBuffer (для DeepFilterNet / VAD / Parakeet)
+        // 1. Always feed the UN-ducked mono signal into ringBuffer (for DeepFilterNet / VAD / Parakeet)
         if inRight == nil && inStride == 1 {
             ring.write(inLeft, count: inFrames)
         } else if let right = inRight, inStride <= 2 {
@@ -605,7 +605,7 @@ public nonisolated final class IncomingCallTap: @unchecked Sendable {
             ring.writeDownmixedInterleaved(inLeft, frames: inFrames, channels: inStride)
         }
 
-        // 2. В режиме озвучки (muteBehavior = .mutedWhenTapped) пробрасываем приглушённый оригинал в наушники
+        // 2. In voiceover mode (muteBehavior = .mutedWhenTapped), pass ducked original audio to headphones
         guard passThroughEnabled else { return }
 
         let outBuffers = UnsafeMutableAudioBufferListPointer(outOutputData)
@@ -649,7 +649,7 @@ public nonisolated final class IncomingCallTap: @unchecked Sendable {
                 outPtr.advanced(by: frames * outCh).initialize(repeating: 0, count: tailFloats)
             }
         } else {
-            // Non-interleaved выходной буфер (по каналу на AudioBuffer)
+            // Non-interleaved output buffer (one channel per AudioBuffer)
             guard let rawL = outBuffers[0].mData, let rawR = outBuffers[1].mData else { return }
             let outL = rawL.assumingMemoryBound(to: Float.self)
             let outR = rawR.assumingMemoryBound(to: Float.self)
@@ -702,8 +702,8 @@ public nonisolated final class IncomingCallTap: @unchecked Sendable {
                     cb?()
                 }
             } catch {
-                // При переключении AirPods новое устройство может инициализироваться с задержкой —
-                // делаем отложенную повторную попытку, если пользователь сам не остановил захват
+                // When switching AirPods, the new device may finish initializing after a brief delay —
+                // schedule one delayed retry unless the user explicitly stopped or restarted capture
                 let retryGen = self.lifecycleGeneration
                 self.controlQueue.asyncAfter(deadline: .now() + .milliseconds(450)) { [weak self] in
                     guard let self,
@@ -717,7 +717,7 @@ public nonisolated final class IncomingCallTap: @unchecked Sendable {
                             cb?()
                         }
                     } catch {
-                        // Устройство так и не стало доступным — остаёмся в безопасном остановленном состоянии
+                        // Device remained unavailable — stay safely stopped
                     }
                 }
             }

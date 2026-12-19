@@ -113,7 +113,7 @@ final class LiveSubtitlesWindowController {
         p.hasShadow = true
         p.hidesOnDeactivate = false
         p.isMovableByWindowBackground = true
-        p.sharingType = .none // Скрыто при демонстрации экрана в MS Teams / Slack
+        p.sharingType = .none // Hidden during screen sharing in MS Teams / Slack
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
         let rootView = LiveSubtitlesView(vm: viewModel, onClear: onClear, onClose: onClose)
@@ -126,7 +126,7 @@ final class LiveSubtitlesWindowController {
     }
 }
 
-/// Нативная зона перетаскивания окна в шапке
+/// Native window drag region in the floating panel header
 private struct WindowDragHandle: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
         DragHandleNSView()
@@ -171,7 +171,7 @@ private struct LiveSubtitlesView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Шапка окна (перетаскивается за любую свободную область)
+            // Window header (draggable from any free space)
             ZStack {
                 WindowDragHandle()
 
@@ -255,7 +255,7 @@ private struct LiveSubtitlesView: View {
             .frame(height: 34)
             .background(Color.black.opacity(0.42))
 
-            // Лента субтитров в стиле телесуфлёра (плавный скролл, мягкое затухание сверху, фокус на активной зоне)
+            // Teleprompter-style subtitle feed (smooth scroll, top fade mask, active reading zone contrast)
             ScrollViewReader { proxy in
                 ZStack(alignment: .bottomTrailing) {
                     ScrollView(.vertical) {
@@ -340,7 +340,7 @@ private struct LiveSubtitlesView: View {
                                 .id(entry.id)
                             }
 
-                            // Зона живого черновика внизу телесуфлёра
+                            // Live draft area pinned at the bottom of the teleprompter
                             if let draft = vm.draft, !draft.originalText.isEmpty {
                                 let draftLang = draft.detectedLanguage
                                 HStack(alignment: .top, spacing: 8) {
@@ -519,14 +519,14 @@ private struct LiveSubtitlesView: View {
 
     private func speakerColor(for index: Int) -> Color {
         let palette: [Color] = [
-            Color(red: 0.42, green: 0.76, blue: 1.00), // Голубой
-            Color(red: 0.40, green: 0.90, blue: 0.62), // Изумрудный
-            Color(red: 1.00, green: 0.72, blue: 0.36), // Оранжевый
-            Color(red: 0.80, green: 0.58, blue: 1.00), // Сиреневый
-            Color(red: 1.00, green: 0.52, blue: 0.68), // Розовый
-            Color(red: 0.36, green: 0.92, blue: 0.92), // Бирюзовый
-            Color(red: 0.96, green: 0.88, blue: 0.42), // Жёлтый
-            Color(red: 0.66, green: 0.74, blue: 1.00), // Индиго
+            Color(red: 0.42, green: 0.76, blue: 1.00), // Sky blue
+            Color(red: 0.40, green: 0.90, blue: 0.62), // Emerald
+            Color(red: 1.00, green: 0.72, blue: 0.36), // Orange
+            Color(red: 0.80, green: 0.58, blue: 1.00), // Lavender
+            Color(red: 1.00, green: 0.52, blue: 0.68), // Pink
+            Color(red: 0.36, green: 0.92, blue: 0.92), // Cyan
+            Color(red: 0.96, green: 0.88, blue: 0.42), // Yellow
+            Color(red: 0.66, green: 0.74, blue: 1.00), // Indigo
         ]
         let safeIdx = max(0, index - 1) % palette.count
         return palette[safeIdx]
@@ -564,7 +564,7 @@ private struct LiveSubtitlesView: View {
         }
     }
 
-    /// Плавная прокрутка телесуфлёра с коалесцингом (~85 мс), чтобы быстрые токены не дёргали текст
+    /// Coalesced smooth teleprompter scroll (~85 ms) so fast token streams don't jitter the viewport
     private func scheduleSmoothScroll(_ proxy: ScrollViewProxy, immediate: Bool) {
         pendingScrollTask?.cancel()
         pendingScrollTask = Task { @MainActor in

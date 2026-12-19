@@ -53,7 +53,7 @@ final class TranslationHUDController {
         p.backgroundColor = .clear
         p.hasShadow = true
         p.hidesOnDeactivate = false
-        p.sharingType = .none // Скрыто при демонстрации экрана в Slack/Teams
+        p.sharingType = .none // Hidden during screen sharing in Slack/Teams
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         p.isMovableByWindowBackground = true
 

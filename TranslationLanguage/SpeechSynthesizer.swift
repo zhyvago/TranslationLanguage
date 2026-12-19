@@ -34,9 +34,9 @@ public nonisolated enum SpeechSynthesizerError: LocalizedError {
     }
 }
 
-/// Абстракция локального TTS-движка с ленивой загрузкой/выгрузкой.
-/// Позволяет бесшовно менять бэкенд (System AVSpeechSynthesizer, Piper ONNX, Qwen3-TTS)
-/// без изменений в очереди воспроизведения, AVAudioUnitTimePitch и ducking.
+/// Abstraction for a local TTS engine with lazy load/unload lifecycle.
+/// Allows swapping backends (System AVSpeechSynthesizer, Piper ONNX, Qwen3-TTS)
+/// without changing the playback queue, AVAudioUnitTimePitch, or ducking routing.
 public nonisolated protocol SpeechSynthesizer: Sendable {
     var displayName: String { get }
     var isLoaded: Bool { get }
@@ -45,9 +45,9 @@ public nonisolated protocol SpeechSynthesizer: Sendable {
     func synthesize(_ text: String, language: TranslationLanguage) async throws -> SynthesizedAudio
 }
 
-/// Встроенный TTS на базе AVSpeechSynthesizer.write(_:toBufferCallback:).
-/// Возвращает сырой PCM (Float32 mono) для дальнейшего воспроизведения через AVAudioUnitTimePitch.
-/// Автоматически выбирает лучший установленный голос macOS (Premium → Enhanced → Default).
+/// Built-in TTS powered by AVSpeechSynthesizer.write(_:toBufferCallback:).
+/// Returns raw mono Float32 PCM for playback through AVAudioUnitTimePitch.
+/// Automatically selects the highest-quality installed macOS voice (Premium -> Enhanced -> Default).
 public nonisolated final class SystemSpeechSynthesizer: SpeechSynthesizer, @unchecked Sendable {
     private nonisolated final class SynthesisJob: @unchecked Sendable {
         let lock = OSAllocatedUnfairLock(initialState: JobState())
@@ -192,11 +192,11 @@ public nonisolated final class SystemSpeechSynthesizer: SpeechSynthesizer, @unch
             return out
         }
 
-        /// Срезает длинные пустые паузы в начале и конце фразы, чтобы клаузы шли плотнее
+        /// Trims leading and trailing silence so consecutive clauses flow tightly
         private static func trimSilence(_ samples: [Float], sampleRate: Double) -> [Float] {
             guard !samples.isEmpty else { return [] }
             let threshold: Float = 0.0025
-            let margin = Int(sampleRate * 0.025) // 25 мс мягкий запас
+            let margin = Int(sampleRate * 0.025) // 25 ms soft padding
 
             var firstNonSilent = 0
             while firstNonSilent < samples.count && abs(samples[firstNonSilent]) < threshold {
@@ -217,8 +217,8 @@ public nonisolated final class SystemSpeechSynthesizer: SpeechSynthesizer, @unch
         }
     }
 
-    /// Потокобезопасный делегат с привязкой к конкретному экземпляру AVSpeechUtterance,
-    /// чтобы отложенный didFinish от предыдущей фразы никогда не оборвал следующую.
+    /// Thread-safe delegate keyed by specific AVSpeechUtterance identity
+    /// so a delayed didFinish from a previous utterance can never abort the next one.
     private nonisolated final class DelegateProxy: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
         private struct Handlers {
             var finish: (@Sendable () -> Void)?
@@ -425,7 +425,7 @@ public nonisolated final class SystemSpeechSynthesizer: SpeechSynthesizer, @unch
             return AVSpeechSynthesisVoice(language: language == .ru ? "ru-RU" : "en-US")
         }
 
-        // Предпочитаем Premium > Enhanced > Default; для RU приоритет Милена/Юрий (без novelty-голосов)
+        // Prefer Premium > Enhanced > Default; prioritize Milena/Yuri for RU (excluding novelty voices)
         return matching.max { lhs, rhs in
             voiceScore(lhs, language: language) < voiceScore(rhs, language: language)
         }

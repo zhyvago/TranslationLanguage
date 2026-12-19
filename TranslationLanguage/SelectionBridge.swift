@@ -9,13 +9,13 @@ enum SelectionBridge {
         let items: [[NSPasteboard.PasteboardType: Data]]
     }
 
-    /// Проверяет разрешение Accessibility и при необходимости показывает системный запрос
+    /// Checks Accessibility permission and optionally displays the system prompt
     static func ensureAccessibilityPermission(prompt: Bool = true) -> Bool {
         let options = ["AXTrustedCheckOptionPrompt": prompt] as CFDictionary
         return AXIsProcessTrustedWithOptions(options)
     }
 
-    /// Считывает выделенный текст в активном приложении (AX API -> безопасный fallback на Cmd+C)
+    /// Reads selected text from the frontmost app (AX API -> safe Cmd+C clipboard fallback)
     static func captureSelectedText(selectAllIfEmpty: Bool = false) async -> String? {
         if let axText = readSelectedTextViaAX(), !axText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return axText
@@ -38,7 +38,7 @@ enum SelectionBridge {
         return nil
     }
 
-    /// Вставляет переведённый текст на место выделения и восстанавливает исходный буфер обмена
+    /// Replaces the current selection with translated text and restores the original pasteboard
     static func replaceSelection(with text: String) async {
         let pb = NSPasteboard.general
         let backup = snapshotPasteboard(pb)
@@ -48,7 +48,7 @@ enum SelectionBridge {
 
         sendKeyCombo(keyCode: CGKeyCode(kVK_ANSI_V), flags: .maskCommand)
 
-        // Electron-приложения читают буфер асинхронно — даём паузу перед восстановлением
+        // Electron apps read the clipboard asynchronously — wait briefly before restoring
         try? await Task.sleep(for: .milliseconds(220))
         restorePasteboard(pb, from: backup)
     }

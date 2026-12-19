@@ -46,7 +46,7 @@ public nonisolated final class VirtualMicRouter: @unchecked Sendable {
             throw VirtualMicError.blackHoleNotInstalled
         }
 
-        // Привязываем выходной AVAudioEngine строго к BlackHole 2ch
+        // Bind the output AVAudioEngine strictly to BlackHole 2ch
         let outputNode = outputEngine.outputNode
         guard let outputUnit = outputNode.audioUnit else {
             throw VirtualMicError.audioUnitSetupFailed(-1)
@@ -75,7 +75,7 @@ public nonisolated final class VirtualMicRouter: @unchecked Sendable {
             throw VirtualMicError.audioUnitSetupFailed(-2)
         }
 
-        // SourceNode для мгновенного Bypass микрофона (тишина, когда Bypass выключен)
+        // SourceNode for instant microphone Bypass (outputs silence when Bypass is off)
         let ring = self.bypassRing
         let flagLock = self.bypassEnabledLock
         let sourceNode = AVAudioSourceNode(format: monoFormat) { _, _, frameCount, audioBufferList -> OSStatus in
@@ -125,7 +125,7 @@ public nonisolated final class VirtualMicRouter: @unchecked Sendable {
         bypassRing.reset()
     }
 
-    /// Отправляет короткий тестовый тон 440 Гц в BlackHole 2ch (для проверки в настройках Slack/Teams)
+    /// Sends a short 440 Hz test tone to BlackHole 2ch (for verifying routing in Slack/Teams settings)
     public func playTestChime() throws {
         if !isStarted { try start() }
 
@@ -140,7 +140,7 @@ public nonisolated final class VirtualMicRouter: @unchecked Sendable {
         playPCM(samples, sampleRate: outputSampleRate)
     }
 
-    /// Универсальный вход для проигрывания PCM-аудио в виртуальный микрофон (используется и в Stage 4 TTS)
+    /// General-purpose entry point to play PCM audio into the virtual mic (also used in Stage 4 TTS)
     public func playPCM(_ samples: [Float], sampleRate: Double) {
         guard isStarted, !samples.isEmpty else { return }
 
@@ -162,7 +162,7 @@ public nonisolated final class VirtualMicRouter: @unchecked Sendable {
             return
         }
 
-        // Ресемплинг (например, 24 кГц от Pocket/Kokoro TTS -> 48 кГц BlackHole)
+        // Resample (e.g. 24 kHz from Pocket/Kokoro TTS -> 48 kHz BlackHole)
         guard let converter = AVAudioConverter(from: inFormat, to: outFormat) else { return }
         let ratio = outputSampleRate / sampleRate
         let outCap = AVAudioFrameCount(ceil(Double(samples.count) * ratio)) + 16
@@ -186,7 +186,7 @@ public nonisolated final class VirtualMicRouter: @unchecked Sendable {
         }
     }
 
-    /// Включает/выключает прямой проброс вашего физического микрофона в BlackHole 2ch
+    /// Toggles direct passthrough of the physical microphone into BlackHole 2ch
     public func setLiveMicBypass(_ enabled: Bool) {
         if enabled {
             do {

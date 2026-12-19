@@ -15,7 +15,7 @@ DerivedData/
 *.dSYM.zip
 *.dSYM
 
-# SwiftPM local build cache (Package.resolved остаётся в git для фиксации версий)
+# SwiftPM local build cache (Package.resolved stays tracked in git to pin versions)
 .build/
 .swiftpm/
 

@@ -185,7 +185,7 @@ struct SyncTranslatorApp: App {
 
 @MainActor
 final class TranslatorAppViewModel: ObservableObject {
-    // Этапы 0–1 (перевод текста и чатов)
+    // Stages 0–1 (text & chat translation)
     @Published var inputText = "Посмотри, пожалуйста, PR по обновлению WebView — на iOS пропадает фокус после модалки."
     @Published var outputText = ""
     @Published var statusLine = ""
@@ -194,7 +194,7 @@ final class TranslatorAppViewModel: ObservableObject {
     @Published var downloadProgress: Double?
     @Published var hasAccessibilityPermission = false
 
-    // Этап 2 (аудио-контур + опциональный шумодав DeepFilterNet3)
+    // Stage 2 (audio routing + optional DeepFilterNet3 denoiser)
     @Published var isTapRunning = false
     @Published var incomingLevel: Float = 0
     @Published var audioStatus = ""
@@ -207,7 +207,7 @@ final class TranslatorAppViewModel: ObservableObject {
         didSet { denoiser.setAttenuationLimit(denoiserAttenLimDb) }
     }
 
-    // Этап 3 (живые субтитры + диаризация спикеров)
+    // Stage 3 (live subtitles + speaker diarization)
     @Published var isSubtitlesRunning = false
     @Published var isLoadingAudioModels = false
     @Published var isDiarizationEnabled = true
@@ -223,7 +223,7 @@ final class TranslatorAppViewModel: ObservableObject {
     }
     @Published var subtitlesStatus = ""
 
-    // Этап 3+ (синхронная озвучка TTS + адаптивное ускорение + Core Audio ducking)
+    // Stage 3+ (synchronous TTS voiceover + adaptive speedup + Core Audio ducking)
     @Published var isVoiceoverEnabled = false
     @Published var isLoadingVoiceover = false
     @Published var isDuckingEnabled = true {
@@ -463,8 +463,8 @@ final class TranslatorAppViewModel: ObservableObject {
                 pipeline.enqueuePCM16k(chunk)
             }
 
-            // Если озвучка уже включена пользователем — лениво поднимаем TTS ДО старта tap,
-            // чтобы Core Audio зарегистрировал процесс приложения и исключил петлю в systemExcludingSelf
+            // If voiceover is already toggled on, lazily start TTS BEFORE starting the tap
+            // so Core Audio registers this app's process and excludes it from systemExcludingSelf
             if isVoiceoverEnabled && !ttsPlayer.isRunning {
                 await setVoiceoverEnabled(true)
             }
@@ -557,13 +557,13 @@ final class TranslatorAppViewModel: ObservableObject {
             ttsStatus = "Загрузка TTS..."
 
             do {
-                // 1. Сначала запускаем AVAudioEngine озвучки, чтобы Core Audio зарегистрировал наш PID
+                // 1. Start the voiceover AVAudioEngine first so Core Audio registers our PID
                 try await ttsPlayer.start { [weak self] msg in
                     guard let vm = self else { return }
                     Task { @MainActor in vm.ttsStatus = msg }
                 }
 
-                // Если за время загрузки пользователь уже выключил озвучку — откатываемся
+                // Roll back if the user turned off voiceover while TTS was still loading
                 guard voiceoverToggleGeneration == myGen else {
                     await ttsPlayer.stopAndUnload()
                     return
@@ -574,7 +574,7 @@ final class TranslatorAppViewModel: ObservableObject {
                     subtitlesWindow.viewModel.isVoiceoverEnabled = true
                 }
 
-                // 2. Затем переключаем Process Tap в режим mutedWhenTapped + ducking pass-through
+                // 2. Switch Process Tap into mutedWhenTapped + ducking pass-through mode
                 applyDuckingRoutingState()
             } catch {
                 guard voiceoverToggleGeneration == myGen else { return }
@@ -597,7 +597,7 @@ final class TranslatorAppViewModel: ObservableObject {
             if subtitlesWindow.viewModel.isVoiceoverEnabled != false {
                 subtitlesWindow.viewModel.isVoiceoverEnabled = false
             }
-            // Сначала возвращаем tap в .unmuted, чтобы звук звонка мгновенно пошёл напрямую
+            // Return the tap to .unmuted first so call audio routes directly right away
             try? incomingTap.setDuckingPassThroughEnabled(false)
             await ttsPlayer.stopAndUnload()
             if voiceoverToggleGeneration == myGen {

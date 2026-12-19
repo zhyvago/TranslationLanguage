@@ -24,9 +24,9 @@ public nonisolated struct TranslationDirection: Sendable, Equatable {
 }
 
 public nonisolated enum TranslationModelPreset: String, Sendable, CaseIterable {
-    /// ~2.6 GB RAM — минимальный след, оптимум для параллельной работы со звонками
+    /// ~2.6 GB RAM — minimal footprint, optimal for running alongside live calls
     case fast4Bit
-    /// ~4.2 GB RAM — выше точность нюансов EN ⇄ RU, комфортно на 24 ГБ
+    /// ~4.2 GB RAM — higher EN ⇄ RU nuance accuracy, comfortable on 24 GB Macs
     case quality8Bit
 
     var configuration: ModelConfiguration {
@@ -65,7 +65,7 @@ public actor TranslationEngine {
     private let preset: TranslationModelPreset
     private let cacheLimitBytes: Int
 
-    /// 256 МБ кэша MLX хватает под активации без раздувания резидентной памяти GPU
+    /// 256 MB MLX cache is enough for activations without bloating resident GPU memory
     public init(
         preset: TranslationModelPreset = .fast4Bit,
         cacheLimitMB: Int = 256
@@ -79,7 +79,7 @@ public actor TranslationEngine {
         container != nil
     }
 
-    /// Скачивает (при первом запуске) и загружает веса TranslateGemma в объединённую память
+    /// Downloads (on first run) and loads TranslateGemma weights into unified memory
     public func loadModel(
         progressHandler: (@Sendable (Double) -> Void)? = nil
     ) async throws {
@@ -97,13 +97,13 @@ public actor TranslationEngine {
         )
     }
 
-    /// Полная выгрузка модели (для режима простоя или смены пресета)
+    /// Completely unloads the model (for idle mode or switching presets)
     public func unloadModel() {
         container = nil
         Memory.clearCache()
     }
 
-    /// Эвристика для рабочих чатов: если кириллицы >= 15% от всех букв, текст считается русским
+    /// Heuristic for workplace chats: treat text as Russian when Cyrillic makes up >= 15% of letters
     public nonisolated static func detectDirection(for text: String) -> TranslationDirection {
         var cyrillicCount = 0
         var latinCount = 0
@@ -124,7 +124,7 @@ public actor TranslationEngine {
         return cyrillicRatio >= 0.15 ? .ruToEn : .enToRu
     }
 
-    /// Потоковый перевод с возвратом метрик скорости и памяти (EN ⇄ RU)
+    /// Streaming translation with speed and memory metrics (EN ⇄ RU)
     public func translate(
         _ rawText: String,
         direction: TranslationDirection? = nil,
@@ -145,7 +145,7 @@ public actor TranslationEngine {
         )
     }
 
-    /// Потоковый перевод с произвольной ISO 639-1 языковой парой (все языки TranslateGemma)
+    /// Streaming translation for any ISO 639-1 language pair supported by TranslateGemma
     public func translate(
         _ rawText: String,
         sourceLanguageCode: String,
@@ -169,7 +169,7 @@ public actor TranslationEngine {
             target: TranslationLanguage(rawValue: tgtCode) ?? .ru
         )
 
-        // TranslateGemma3MessageGenerator ожидает source_lang_code и target_lang_code в additionalContext
+        // TranslateGemma3MessageGenerator expects source_lang_code and target_lang_code in additionalContext
         let userInput = UserInput(
             chat: [.user(trimmed)],
             additionalContext: [
@@ -178,7 +178,7 @@ public actor TranslationEngine {
             ]
         )
 
-        // Низкая температура — точный перевод без «творческих» вставок
+        // Low temperature for faithful translation without creative additions
         let parameters = GenerateParameters(
             maxTokens: maxTokens,
             temperature: 0.1
@@ -214,7 +214,7 @@ public actor TranslationEngine {
             }
         }
 
-        // Очищаем временные буферы после каждого запроса — KV-кэш не копится между переводами
+        // Clear temporary buffers after each request so KV cache doesn't grow across translations
         Memory.clearCache()
         try Task.checkCancellation()
 

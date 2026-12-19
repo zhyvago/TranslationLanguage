@@ -29,7 +29,7 @@ public nonisolated struct AudioProcessInfo: Identifiable, Sendable, Equatable {
 }
 
 public nonisolated enum AudioDeviceCatalog {
-    /// Возвращает все процессы, зарегистрированные в Core Audio
+    /// Returns all processes registered with Core Audio
     public static func allAudioProcesses() -> [AudioProcessInfo] {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyProcessObjectList,
@@ -69,12 +69,12 @@ public nonisolated enum AudioDeviceCatalog {
         }
     }
 
-    /// Все Core Audio процессы Slack и Microsoft Teams (включая helper/renderer)
+    /// All Core Audio processes belonging to Slack and Microsoft Teams (including helpers/renderers)
     public static func slackAndTeamsProcesses() -> [AudioProcessInfo] {
         allAudioProcesses().filter(\.isSlackOrTeams)
     }
 
-    /// AudioObjectID текущего приложения (чтобы исключать собственный звук в глобальном tap)
+    /// AudioObjectID of the current app process (used to exclude self audio in global tap mode)
     public static func selfProcessObjectID() -> AudioObjectID? {
         var pid = ProcessInfo.processInfo.processIdentifier
         var address = AudioObjectPropertyAddress(
@@ -96,7 +96,7 @@ public nonisolated enum AudioDeviceCatalog {
         return objID
     }
 
-    /// Текущее системное устройство вывода и его UID (для тактирования Aggregate Device)
+    /// Current system default output device UID (used to clock the Aggregate Device)
     public static func defaultOutputDeviceUID() -> String? {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultOutputDevice,
@@ -114,7 +114,7 @@ public nonisolated enum AudioDeviceCatalog {
         return readCFString(of: deviceID, selector: kAudioDevicePropertyDeviceUID)
     }
 
-    /// Поиск AudioDeviceID для BlackHole 2ch (с проверкой наличия выходных потоков)
+    /// Finds the AudioDeviceID for BlackHole 2ch (verifying it has output streams)
     public static func findBlackHole2chOutputDevice() -> AudioDeviceID? {
         allDevices().first { deviceID in
             let name = readCFString(of: deviceID, selector: kAudioObjectPropertyName) ?? ""
@@ -125,7 +125,7 @@ public nonisolated enum AudioDeviceCatalog {
         }
     }
 
-    /// Реальный физический микрофон (исключая BlackHole, чтобы не создать петлю при Bypass)
+    /// Finds a real physical microphone (excluding BlackHole to prevent feedback loops in Bypass mode)
     public static func findPhysicalInputDevice() -> AudioDeviceID? {
         var defaultAddr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultInputDevice,

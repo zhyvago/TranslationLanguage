@@ -4,7 +4,7 @@ import NaturalLanguage
 public nonisolated struct DetectedLanguage: Sendable, Equatable {
     public let code: String          // ISO 639-1 ("en", "de", "fr", "ru", ...)
     public let shortBadge: String    // "EN", "DE", "FR", "RU", ...
-    public let localizedName: String // "Английский", "Немецкий", ...
+    public let localizedName: String // Localized display name (e.g. "English", "German", ...)
     public let flag: String          // "🇬🇧", "🇩🇪", ...
     public let confidence: Double
 
@@ -29,10 +29,10 @@ public nonisolated struct DetectedLanguage: Sendable, Equatable {
     }
 }
 
-/// Быстрый локальный детектор языка речи на базе встроенного Apple NaturalLanguage.
-/// Ограничен 25 европейскими языками Parakeet TDT v3 и защищён от «мигания» на коротких фразах.
+/// Fast on-device speech language detector built on Apple NaturalLanguage.
+/// Constrained to Parakeet TDT v3's 25 European languages with anti-flicker protection for short phrases.
 public nonisolated enum LanguageDetector {
-    /// 25 языков, поддерживаемых Parakeet TDT v3
+    /// 25 languages supported by Parakeet TDT v3
     private static let parakeetConstraints: [NLLanguage] = [
         .english, .russian, .german, .french, .spanish,
         .italian, .portuguese, .dutch, .polish, .ukrainian,
@@ -78,8 +78,8 @@ public nonisolated enum LanguageDetector {
         languageMeta[code.lowercased()] ?? (code.uppercased(), "🌐")
     }
 
-    /// Определяет язык реплики с защитой от ложных срабатываний на коротких обрывках ("Okay", "No").
-    /// При низкой уверенности наследует `fallbackCode` (язык того же спикера или звонка).
+    /// Detects the language of an utterance while guarding against false switches on short fragments ("Okay", "No").
+    /// Falls back to `fallbackCode` (same speaker's or call's recent language) when confidence is low.
     public static func detect(
         for rawText: String,
         fallbackCode: String = "en"
@@ -89,14 +89,14 @@ public nonisolated enum LanguageDetector {
             return .fromCode(fallbackCode, confidence: 0)
         }
 
-        // 1. Быстрая проверка письменности для кириллицы (RU / UK / BG) и греческого
+        // 1. Fast script-based check for Cyrillic (RU / UK / BG) and Greek
         if let scriptLang = detectByScript(text) {
             return scriptLang
         }
 
         let words = text.split(whereSeparator: \.isWhitespace)
 
-        // 2. NaturalLanguage NLLanguageRecognizer с ограничением на 25 языков Parakeet
+        // 2. NaturalLanguage NLLanguageRecognizer constrained to Parakeet's 25 languages
         let recognizer = NLLanguageRecognizer()
         recognizer.languageConstraints = parakeetConstraints
         recognizer.processString(text)
@@ -109,8 +109,8 @@ public nonisolated enum LanguageDetector {
         let bestCode = normalizeISO639_1(best.key.rawValue)
         let bestConf = best.value
 
-        // Для коротких реплик (1–2 слова или < 12 символов) требуем высокую уверенность,
-        // иначе наследуем предыдущий язык спикера, чтобы бейдж не мигал EN → DE → EN на "Okay."
+        // Require high confidence on very short utterances (1–2 words or < 12 chars),
+        // otherwise inherit the speaker's previous language so the badge doesn't flicker on "Okay."
         let minConfidence: Double
         if words.count <= 2 || text.count < 12 {
             minConfidence = 0.82
@@ -128,13 +128,13 @@ public nonisolated enum LanguageDetector {
             return .fromCode(bestCode, confidence: bestConf)
         }
 
-        // Если текущий fallback тоже среди топ-гипотез с заметной вероятностью — сохраняем его
+        // Keep current fallback if it is also among the top hypotheses with meaningful probability
         if let fallbackProb = hypotheses.first(where: { normalizeISO639_1($0.key.rawValue) == fallbackCode })?.value,
            fallbackProb >= 0.18 {
             return .fromCode(fallbackCode, confidence: fallbackProb)
         }
 
-        // Неуверенный fallback: передаём confidence = 0, чтобы LanguageMemory не закрепляла его как уверенный
+        // Low-confidence fallback: return confidence 0 so LanguageMemory does not lock it in as confident
         return .fromCode(fallbackCode, confidence: 0)
     }
 
@@ -152,14 +152,14 @@ public nonisolated enum LanguageDetector {
             if (0x0400...0x04FF).contains(v) || (0x0500...0x052F).contains(v) {
                 cyrillic += 1
                 switch v {
-                case 0x0404, 0x0454, // Є є
-                     0x0406, 0x0456, // І і
-                     0x0407, 0x0457, // Ї ї
-                     0x0490, 0x0491: // Ґ ґ
+                case 0x0404, 0x0454, // Ukrainian Ye
+                     0x0406, 0x0456, // Ukrainian I
+                     0x0407, 0x0457, // Ukrainian Yi
+                     0x0490, 0x0491: // Ukrainian Ghe with upturn
                     ukSpecific += 1
-                case 0x0401, 0x0451, // Ё ё
-                     0x042B, 0x044B, // Ы ы
-                     0x042D, 0x044D: // Э э
+                case 0x0401, 0x0451, // Russian Yo
+                     0x042B, 0x044B, // Russian Yeru
+                     0x042D, 0x044D: // Russian E
                     ruSpecific += 1
                 default:
                     break
@@ -185,7 +185,7 @@ public nonisolated enum LanguageDetector {
             if ruSpecific > 0 {
                 return .fromCode("ru", confidence: 0.95)
             }
-            // Уточняем RU / UK / BG через NLLanguageRecognizer среди кириллических языков
+            // Disambiguate RU / UK / BG using NLLanguageRecognizer constrained to Cyrillic languages
             let recognizer = NLLanguageRecognizer()
             recognizer.languageConstraints = [.russian, .ukrainian, .bulgarian]
             recognizer.processString(text)
