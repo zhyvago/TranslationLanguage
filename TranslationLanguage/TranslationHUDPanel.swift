@@ -142,7 +142,7 @@ private struct HUDContentView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text(vm.directionLabel.isEmpty ? "Перевод" : vm.directionLabel)
+                Text(vm.directionLabel.isEmpty ? "Translation" : vm.directionLabel)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -171,10 +171,10 @@ private struct HUDContentView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer()
-                Button("Копировать", action: onCopy)
+                Button("Copy", action: onCopy)
                     .controlSize(.small)
                     .disabled(vm.translatedText.isEmpty)
-                Button("Вставить", action: onReplace)
+                Button("Replace", action: onReplace)
                     .controlSize(.small)
                     .buttonStyle(.borderedProminent)
                     .disabled(vm.translatedText.isEmpty || vm.isStreaming)

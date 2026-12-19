@@ -41,6 +41,8 @@ public nonisolated enum TranslationModelPreset: String, Sendable, CaseIterable {
 
 public nonisolated struct TranslationMetrics: Sendable {
     public let direction: TranslationDirection
+    public let sourceLanguageCode: String
+    public let targetLanguageCode: String
     public let timeToFirstTokenMs: Int
     public let totalTimeMs: Int
     public let tokensPerSecond: Double
@@ -54,8 +56,8 @@ public nonisolated enum TranslationEngineError: LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .modelNotLoaded: return "Модель перевода ещё не загружена."
-        case .emptyInput: return "Пустой текст для перевода."
+        case .modelNotLoaded: return "Translation model is not loaded yet."
+        case .emptyInput: return "Input text is empty."
         }
     }
 }
@@ -222,6 +224,8 @@ public actor TranslationEngine {
         let snapshot = Memory.snapshot()
         let metrics = TranslationMetrics(
             direction: resolvedDirection,
+            sourceLanguageCode: srcCode,
+            targetLanguageCode: tgtCode,
             timeToFirstTokenMs: firstTokenMs ?? totalMs,
             totalTimeMs: totalMs,
             tokensPerSecond: tokensPerSecond,

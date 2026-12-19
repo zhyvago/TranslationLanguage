@@ -20,13 +20,13 @@ public nonisolated enum IncomingCallTapError: LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .noTargetProcesses:
-            return "Не найдены активные аудиопроцессы Slack или Teams. Начните звонок или переключитесь на системный захват."
+            return "No active Slack or Teams audio processes found. Start a call or switch to system audio capture."
         case .noDefaultOutputDevice:
-            return "Не удалось определить системное устройство вывода."
+            return "Unable to determine the default system output device."
         case .coreAudioFailed(let step, let status):
-            return "Ошибка Core Audio на шаге \(step): OSStatus \(status)"
+            return "Core Audio error at \(step): OSStatus \(status)"
         case .invalidTapFormat:
-            return "Не удалось инициализировать формат ресемплера 16 кГц."
+            return "Failed to initialize the 16 kHz audio resampler format."
         }
     }
 }
@@ -414,7 +414,7 @@ public nonisolated final class IncomingCallTap: @unchecked Sendable {
 
         case .systemExcludingSelf:
             let exclude = AudioDeviceCatalog.selfProcessObjectID().map { [$0] } ?? []
-            capturedNames = ["System Audio (кроме нас)"]
+            capturedNames = ["System Audio (excluding self)"]
             if enableDuckingPassThrough {
                 description = CATapDescription(stereoGlobalTapButExcludeProcesses: exclude)
             } else {

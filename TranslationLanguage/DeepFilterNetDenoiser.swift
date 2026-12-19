@@ -95,7 +95,7 @@ public nonisolated final class DeepFilterNetDenoiser: AudioDenoiser, @unchecked 
         guard let initRequest else { return }
 
         guard let path = modelPath, FileManager.default.fileExists(atPath: path) else {
-            print("[DeepFilterNet] Модель DeepFilterNet3_onnx.tar.gz не найдена в Bundle Resources")
+            print("[DeepFilterNet] DeepFilterNet3_onnx.tar.gz not found in Bundle Resources")
             controlLock.withLock { s in
                 if s.generation == initRequest.generation {
                     s.lifecycle = .failed

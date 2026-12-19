@@ -1,17 +1,18 @@
 import Foundation
 import NaturalLanguage
 
-public nonisolated struct DetectedLanguage: Sendable, Equatable {
+public nonisolated struct DetectedLanguage: Identifiable, Sendable, Equatable, Hashable {
+    public var id: String { code }
     public let code: String          // ISO 639-1 ("en", "de", "fr", "ru", ...)
     public let shortBadge: String    // "EN", "DE", "FR", "RU", ...
-    public let localizedName: String // Localized display name (e.g. "English", "German", ...)
+    public let localizedName: String // English display name (e.g. "English", "German", ...)
     public let flag: String          // "🇬🇧", "🇩🇪", ...
     public let confidence: Double
 
     public static let english = DetectedLanguage(
         code: "en",
         shortBadge: "EN",
-        localizedName: "Английский",
+        localizedName: "English",
         flag: "🇬🇧",
         confidence: 1.0
     )
@@ -32,6 +33,17 @@ public nonisolated struct DetectedLanguage: Sendable, Equatable {
 /// Fast on-device speech language detector built on Apple NaturalLanguage.
 /// Constrained to Parakeet TDT v3's 25 European languages with anti-flicker protection for short phrases.
 public nonisolated enum LanguageDetector {
+    /// Curated list of target translation languages supported by TranslateGemma 4B (ordered by common usage)
+    public static let supportedTargetCodes: [String] = [
+        "en", "ru", "de", "fr", "es", "it", "pt", "uk", "pl", "nl",
+        "cs", "sk", "ro", "hu", "bg", "hr", "da", "fi", "sv", "el",
+        "et", "lt", "lv", "sl", "mt", "tr", "ja", "zh", "ko",
+    ]
+
+    public static let supportedTargetLanguages: [DetectedLanguage] = supportedTargetCodes.map {
+        .fromCode($0)
+    }
+
     /// 25 languages supported by Parakeet TDT v3
     private static let parakeetConstraints: [NLLanguage] = [
         .english, .russian, .german, .french, .spanish,
@@ -42,36 +54,41 @@ public nonisolated enum LanguageDetector {
         NLLanguage("sl"), NLLanguage("mt"),
     ]
 
+    /// All 29 supported languages for chat/text detection (European + Turkish/CJK)
+    private static let allSupportedConstraints: [NLLanguage] = parakeetConstraints + [
+        .turkish, .japanese, .simplifiedChinese, .traditionalChinese, .korean,
+    ]
+
     private static let languageMeta: [String: (name: String, flag: String)] = [
-        "en": ("Английский", "🇬🇧"),
-        "ru": ("Русский", "🇷🇺"),
-        "de": ("Немецкий", "🇩🇪"),
-        "fr": ("Французский", "🇫🇷"),
-        "es": ("Испанский", "🇪🇸"),
-        "it": ("Итальянский", "🇮🇹"),
-        "pt": ("Португальский", "🇵🇹"),
-        "nl": ("Нидерландский", "🇳🇱"),
-        "pl": ("Польский", "🇵🇱"),
-        "uk": ("Украинский", "🇺🇦"),
-        "cs": ("Чешский", "🇨🇿"),
-        "sk": ("Словацкий", "🇸🇰"),
-        "ro": ("Румынский", "🇷🇴"),
-        "hu": ("Венгерский", "🇭🇺"),
-        "bg": ("Болгарский", "🇧🇬"),
-        "hr": ("Хорватский", "🇭🇷"),
-        "da": ("Датский", "🇩🇰"),
-        "fi": ("Финский", "🇫🇮"),
-        "sv": ("Шведский", "🇸🇪"),
-        "et": ("Эстонский", "🇪🇪"),
-        "lt": ("Литовский", "🇱🇹"),
-        "lv": ("Латышский", "🇱🇻"),
-        "sl": ("Словенский", "🇸🇮"),
-        "el": ("Греческий", "🇬🇷"),
-        "mt": ("Мальтийский", "🇲🇹"),
-        "tr": ("Турецкий", "🇹🇷"),
-        "ja": ("Японский", "🇯🇵"),
-        "zh": ("Китайский", "🇨🇳"),
-        "ko": ("Корейский", "🇰🇷"),
+        "en": ("English", "🇬🇧"),
+        "ru": ("Russian", "🇷🇺"),
+        "de": ("German", "🇩🇪"),
+        "fr": ("French", "🇫🇷"),
+        "es": ("Spanish", "🇪🇸"),
+        "it": ("Italian", "🇮🇹"),
+        "pt": ("Portuguese", "🇵🇹"),
+        "nl": ("Dutch", "🇳🇱"),
+        "pl": ("Polish", "🇵🇱"),
+        "uk": ("Ukrainian", "🇺🇦"),
+        "cs": ("Czech", "🇨🇿"),
+        "sk": ("Slovak", "🇸🇰"),
+        "ro": ("Romanian", "🇷🇴"),
+        "hu": ("Hungarian", "🇭🇺"),
+        "bg": ("Bulgarian", "🇧🇬"),
+        "hr": ("Croatian", "🇭🇷"),
+        "da": ("Danish", "🇩🇰"),
+        "fi": ("Finnish", "🇫🇮"),
+        "sv": ("Swedish", "🇸🇪"),
+        "et": ("Estonian", "🇪🇪"),
+        "lt": ("Lithuanian", "🇱🇹"),
+        "lv": ("Latvian", "🇱🇻"),
+        "sl": ("Slovenian", "🇸🇮"),
+        "el": ("Greek", "🇬🇷"),
+        "mt": ("Maltese", "🇲🇹"),
+        "tr": ("Turkish", "🇹🇷"),
+        "ja": ("Japanese", "🇯🇵"),
+        "zh": ("Chinese", "🇨🇳"),
+        "ko": ("Korean", "🇰🇷"),
     ]
 
     public static func metadata(for code: String) -> (name: String, flag: String) {
@@ -82,7 +99,8 @@ public nonisolated enum LanguageDetector {
     /// Falls back to `fallbackCode` (same speaker's or call's recent language) when confidence is low.
     public static func detect(
         for rawText: String,
-        fallbackCode: String = "en"
+        fallbackCode: String = "en",
+        constrainToParakeet: Bool = true
     ) -> DetectedLanguage {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else {
@@ -96,9 +114,9 @@ public nonisolated enum LanguageDetector {
 
         let words = text.split(whereSeparator: \.isWhitespace)
 
-        // 2. NaturalLanguage NLLanguageRecognizer constrained to Parakeet's 25 languages
+        // 2. NaturalLanguage NLLanguageRecognizer constrained to supported languages
         let recognizer = NLLanguageRecognizer()
-        recognizer.languageConstraints = parakeetConstraints
+        recognizer.languageConstraints = constrainToParakeet ? parakeetConstraints : allSupportedConstraints
         recognizer.processString(text)
 
         let hypotheses = recognizer.languageHypotheses(withMaximum: 3)

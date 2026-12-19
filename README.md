@@ -8,13 +8,13 @@ A native, 100% local macOS menu-bar translator for live calls (Slack, Microsoft 
 
 ### 1. Live Call Subtitles (Teleprompter Overlay)
 - **Two-phase "Draft + Commit" streaming (~1–1.5 s latency):** while someone speaks, **Parakeet TDT v3** (CoreML on Apple Neural Engine) updates a grey italic draft every ~0.9 s. Once a completed clause is detected using word-level timestamps, the audio buffer is trimmed cleanly at the acoustic midpoint and sent to **TranslateGemma 4B** (MLX on Metal GPU) with live token streaming.
-- **25-language auto-detection:** detects the spoken language on-device via Apple `NaturalLanguage` (constrained to Parakeet's 25 European languages), passes the real ISO 639-1 source code to TranslateGemma, and displays a flag + language badge (`🇬🇧 EN`, `🇩🇪 DE`, `🇫🇷 FR`, `🇪🇸 ES`, `🇺🇦 UK`, `🇷🇺 RU`, etc.) beside the speaker tag. Russian speech passes through without redundant translation.
+- **25-language auto-detection & selectable target language:** detects the spoken language on-device via Apple `NaturalLanguage` (constrained to Parakeet's 25 European languages), passes the real ISO 639-1 source code to TranslateGemma, and translates into any of 29 selectable target languages (switchable live right from the menu bar or floating subtitle header). Displays a flag + language badge (`🇬🇧 EN`, `🇩🇪 DE`, `🇫🇷 FR`, `🇪🇸 ES`, `🇺🇦 UK`, `🇷🇺 RU`, etc.) beside the speaker tag, and skips redundant translation when speech is already in the target language.
 - **Speaker diarization:** identifies and tracks speakers (`Speaker 1`, `Speaker 2`, …) using unified loop-padded **WeSpeaker** embeddings with active-speaker hysteresis and phantom-speaker suppression.
-- **Teleprompter UX:** coalesced smooth scrolling, top-edge gradient fade, active reading-zone contrast, grouped consecutive clauses per speaker, screen-share privacy (`sharingType = .none` — hidden during Slack/Teams screen sharing), and an optional experimental **RU draft** toggle.
+- **Teleprompter UX:** coalesced smooth scrolling, top-edge gradient fade, active reading-zone contrast, grouped consecutive clauses per speaker, screen-share privacy (`sharingType = .none` — hidden during Slack/Teams screen sharing), and an optional experimental **Draft** translation toggle.
 
 ### 2. Synchronous Voiceover (TTS + Adaptive Speedup + Audio Ducking)
-- **Pluggable lazy-loaded TTS:** built behind a `SpeechSynthesizer` protocol (`load` / `unload` on toggle) with a zero-dependency macOS `AVSpeechSynthesizer` PCM backend that automatically picks the highest-quality installed voice (`Premium → Enhanced → Default`). Ready to swap in Piper ONNX or Qwen3-TTS.
-- **Adaptive time-stretching (`AVAudioUnitTimePitch`):** since translated Russian phrases are ~15–20% longer than English, playback smoothly accelerates up to `1.30x` without pitch distortion whenever the queue exceeds ~1.4 s, and drops stale unsynthesized items if backlog exceeds 6.5 s.
+- **Pluggable lazy-loaded TTS:** built behind a `SpeechSynthesizer` protocol (`load` / `unload` on toggle) with a zero-dependency macOS `AVSpeechSynthesizer` PCM backend that automatically picks the highest-quality installed voice (`Premium → Enhanced → Default`) for the selected target language. Ready to swap in Piper ONNX or Qwen3-TTS.
+- **Adaptive time-stretching (`AVAudioUnitTimePitch`):** since translated speech can be 15–20% longer than the original, playback smoothly accelerates up to `1.30x` without pitch distortion whenever the queue exceeds ~1.4 s, and drops stale unsynthesized items if backlog exceeds 6.5 s.
 - **Core Audio Process Tap ducking:** when voiceover is enabled, switches the tap to `.mutedWhenTapped` with stereo pass-through and a lock-free exponential gain envelope (35 ms attack to `-12 / -15 / -18 dB`, 350 ms release) while keeping the STT stream at full 100% volume. Automatically reconnects when switching headphones / AirPods.
 
 ### 3. Optional Real-Time Noise Suppression
@@ -84,16 +84,16 @@ After launching, look for the **`character.bubble`** icon in the macOS menu bar 
 ## First-Launch Setup & Permissions
 
 1. **Accessibility permission (for `⌥⌘T` / `⌥⌘R` chat hotkeys):**
-   - Click **"Выдать доступ Accessibility"** in the menu bar popover, or enable `TranslationLanguage` in **System Settings → Privacy & Security → Accessibility**.
+   - Click **"Grant Accessibility Permission (for Slack/Teams)"** in the menu bar popover, or enable `TranslationLanguage` in **System Settings → Privacy & Security → Accessibility**.
 2. **System Audio Recording permission (for call capture):**
    - Granted automatically on the first tap start, or manage it in **System Settings → Privacy & Security → Screen & System Audio Recording → System Audio Recording Only**.
-   - If the status shows *"Только нули"*, confirm this permission is enabled and restart the app.
+   - If the status shows *"All zeros"*, confirm this permission is enabled and restart the app.
 3. **Automatic model downloads (first run only, ~3.2 GB total):**
    - **TranslateGemma 4B (4-bit MLX):** ~2.6 GB (cached in HuggingFace cache).
    - **Parakeet TDT v3 (CoreML):** ~500 MB.
    - **Silero VAD + Pyannote/WeSpeaker Diarizer (CoreML):** ~100 MB.
 4. *(Optional, for better built-in voiceover quality)*:
-   - Install **Enhanced** or **Premium** Russian voices (e.g., *Milena* or *Yuri*) in **System Settings → Accessibility → Spoken Content → System Voice → Manage Voices…**. The app automatically picks the highest-quality installed voice.
+   - Install **Enhanced** or **Premium** voices for your target language in **System Settings → Accessibility → Spoken Content → System Voice → Manage Voices…**. The app automatically picks the highest-quality installed voice for whichever target language is selected.
 
 ---
 
@@ -120,5 +120,5 @@ After launching, look for the **`character.bubble`** icon in the macOS menu bar 
 ## Troubleshooting
 
 - **Only silence / zeros in audio capture:** open *System Settings → Privacy & Security → Screen & System Audio Recording* and verify the app is enabled under *System Audio Recording Only*. If you rebuilt with a new ad-hoc signature, toggle the permission off and back on.
-- **Slack/Teams not detected:** start an active call first, or enable **"Резервный захват (весь системный звук)"** to capture browser calls (Google Meet, Zoom web, YouTube, etc.).
+- **Slack/Teams not detected:** start an active call first, or enable **"Fallback capture (all system audio)"** to capture browser calls (Google Meet, Zoom web, YouTube, etc.).
 - **Bluetooth headphones audio quality:** if Bluetooth switches to low-bandwidth HFP (16 kHz) when using the mic, prefer wired headphones or a separate USB/built-in mic with headphones set to output-only.

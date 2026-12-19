@@ -25,11 +25,19 @@ final class LiveSubtitlesViewModel: ObservableObject {
     }
     @Published var isLoadingVoiceover = false
     @Published var ttsTelemetry: TTSPlaybackTelemetry = .inactive
+    @Published var targetLanguageCode = "ru" {
+        didSet {
+            if targetLanguageCode != oldValue {
+                onTargetLanguageChanged?(targetLanguageCode)
+            }
+        }
+    }
     @Published var autoScrollEnabled = true
     @Published var lastError = ""
 
     var onDraftTranslationChanged: ((Bool) -> Void)?
     var onVoiceoverToggleChanged: ((Bool) -> Void)?
+    var onTargetLanguageChanged: ((String) -> Void)?
 
     private let maxEntries = 200
 
@@ -186,6 +194,39 @@ private struct LiveSubtitlesView: View {
 
                     Spacer(minLength: 8)
 
+                    Menu {
+                        ForEach(LanguageDetector.supportedTargetLanguages) { lang in
+                            Button {
+                                vm.targetLanguageCode = lang.code
+                            } label: {
+                                if lang.code == vm.targetLanguageCode {
+                                    Label("\(lang.flag) \(lang.localizedName) (\(lang.shortBadge))", systemImage: "checkmark")
+                                } else {
+                                    Text("\(lang.flag) \(lang.localizedName) (\(lang.shortBadge))")
+                                }
+                            }
+                        }
+                    } label: {
+                        let targetLang = DetectedLanguage.fromCode(vm.targetLanguageCode)
+                        HStack(spacing: 3) {
+                            Text("→")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.6))
+                            Text(targetLang.flag)
+                                .font(.system(size: 10))
+                            Text(targetLang.shortBadge)
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.white.opacity(0.12), in: Capsule())
+                        .foregroundStyle(.white.opacity(0.92))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("Target translation language")
+
                     HStack(spacing: 4) {
                         Button {
                             vm.isVoiceoverEnabled.toggle()
@@ -198,7 +239,7 @@ private struct LiveSubtitlesView: View {
                                     Image(systemName: vm.isVoiceoverEnabled ? "speaker.wave.2.fill" : "speaker.slash")
                                         .font(.system(size: 11))
                                 }
-                                Text("Озвучка")
+                                Text("Voiceover")
                                     .font(.caption.weight(vm.isVoiceoverEnabled ? .semibold : .regular))
                                 if vm.ttsTelemetry.isActive {
                                     Text(String(format: "%.2fx", vm.ttsTelemetry.currentRate))
@@ -220,22 +261,23 @@ private struct LiveSubtitlesView: View {
                         .disabled(vm.isLoadingVoiceover)
                     }
 
-                    Toggle("RU черновик", isOn: $vm.enableDraftTranslation)
+                    Toggle("Draft", isOn: $vm.enableDraftTranslation)
                         .toggleStyle(.checkbox)
                         .font(.caption)
                         .foregroundStyle(.white.opacity(0.84))
+                        .help("Experimental live draft translation")
 
-                    Toggle("Автоскролл", isOn: $vm.autoScrollEnabled)
+                    Toggle("Auto-scroll", isOn: $vm.autoScrollEnabled)
                         .toggleStyle(.checkbox)
                         .font(.caption)
                         .foregroundStyle(.white.opacity(0.88))
 
-                    Toggle("Ориг.", isOn: $vm.showOriginalEnglish)
+                    Toggle("Orig.", isOn: $vm.showOriginalEnglish)
                         .toggleStyle(.checkbox)
                         .font(.caption)
                         .foregroundStyle(.white.opacity(0.8))
 
-                    Button("Очистить") {
+                    Button("Clear") {
                         vm.clear()
                         onClear()
                     }
@@ -261,7 +303,7 @@ private struct LiveSubtitlesView: View {
                     ScrollView(.vertical) {
                         VStack(alignment: .leading, spacing: 6) {
                             if vm.entries.isEmpty && vm.draft == nil {
-                                Text("Ожидание речи собеседника...")
+                                Text("Waiting for speech...")
                                     .font(.system(size: 14))
                                     .foregroundStyle(.white.opacity(0.5))
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -377,7 +419,7 @@ private struct LiveSubtitlesView: View {
                                                         .controlSize(.mini)
                                                 }
                                                 Spacer(minLength: 8)
-                                                Text("ASR \(draft.asrMs)ms · черновик")
+                                                Text("ASR \(draft.asrMs)ms · draft")
                                                     .font(.system(size: 10, design: .monospaced))
                                                     .foregroundStyle(.white.opacity(0.38))
                                             }
@@ -442,7 +484,7 @@ private struct LiveSubtitlesView: View {
                             HStack(spacing: 4) {
                                 Image(systemName: "arrow.down")
                                     .font(.system(size: 10, weight: .bold))
-                                Text("К новым")
+                                Text("Latest")
                                     .font(.system(size: 11, weight: .semibold))
                             }
                             .padding(.horizontal, 9)
@@ -504,12 +546,12 @@ private struct LiveSubtitlesView: View {
         .padding(.vertical, subtle ? 1 : 2)
         .background(Color.white.opacity(subtle ? 0.08 : 0.13), in: Capsule())
         .foregroundStyle(.white.opacity(subtle ? 0.62 : 0.85))
-        .help("Язык оригинала: \(lang.localizedName)")
+        .help("Original language: \(lang.localizedName)")
     }
 
     private func timingsText(for entry: SubtitleEntry) -> String {
         if entry.isStreaming {
-            return "ASR \(entry.asrMs)ms · перевод…"
+            return "ASR \(entry.asrMs)ms · translating…"
         }
         if entry.diarMs > 0 {
             return "ASR \(entry.asrMs)ms · DIA \(entry.diarMs)ms · MT \(entry.mtMs)ms"
@@ -602,10 +644,10 @@ private struct LiveSubtitlesView: View {
 
     private var statusLabel: String {
         switch vm.speechState {
-        case .idle: return "Субтитры остановлены"
-        case .listening: return "Слушаю звонок (Авто → RU)"
-        case .speechDetected: return "Речь собеседника..."
-        case .processing: return "Распознавание и перевод..."
+        case .idle: return "Subtitles stopped"
+        case .listening: return "Listening (Auto → \(vm.targetLanguageCode.uppercased()))"
+        case .speechDetected: return "Speech detected..."
+        case .processing: return "Transcribing & translating..."
         }
     }
 }

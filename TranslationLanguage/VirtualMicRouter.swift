@@ -12,11 +12,11 @@ public nonisolated enum VirtualMicError: LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .blackHoleNotInstalled:
-            return "BlackHole 2ch не найден. Установите через 'brew install blackhole-2ch' и выполните 'sudo killall coreaudiod'."
+            return "BlackHole 2ch not found. Install via 'brew install blackhole-2ch' and run 'sudo killall coreaudiod'."
         case .physicalMicNotFound:
-            return "Не найден физический микрофон для режима Bypass."
+            return "No physical microphone found for Bypass mode."
         case .audioUnitSetupFailed(let status):
-            return "Не удалось привязать аудиоустройство (OSStatus \(status))."
+            return "Failed to bind audio device (OSStatus \(status))."
         }
     }
 }

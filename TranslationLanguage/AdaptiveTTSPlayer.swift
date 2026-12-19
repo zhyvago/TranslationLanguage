@@ -54,7 +54,7 @@ public nonisolated final class AdaptiveTTSPlayer: @unchecked Sendable {
 
     private struct QueuedUtterance: Sendable {
         let text: String
-        let language: TranslationLanguage
+        let languageCode: String
         let estimatedSeconds: Double
     }
 
@@ -201,13 +201,22 @@ public nonisolated final class AdaptiveTTSPlayer: @unchecked Sendable {
     }
 
     /// Appends a finalized phrase to the FIFO voiceover queue (with snowball-backlog protection).
-    public func enqueue(_ rawText: String, language: TranslationLanguage = .ru) {
+    public func enqueue(_ rawText: String, languageCode: String = "ru") {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard text.count >= 2 else { return }
 
-        let charsPerSec: Double = (language == .ru) ? 14.5 : 16.5
+        let code = languageCode.lowercased()
+        let charsPerSec: Double
+        switch code {
+        case "ja", "zh", "ko":
+            charsPerSec = 6.5
+        case "ru", "uk", "bg", "de":
+            charsPerSec = 14.5
+        default:
+            charsPerSec = 16.5
+        }
         let estSec = max(0.55, Double(text.count) / charsPerSec)
-        let item = QueuedUtterance(text: text, language: language, estimatedSeconds: estSec)
+        let item = QueuedUtterance(text: text, languageCode: code, estimatedSeconds: estSec)
 
         let waiterToResume: CheckedContinuation<QueuedUtterance?, Never>? = lock.withLock { s in
             guard s.isRunning else { return nil }
@@ -256,7 +265,7 @@ public nonisolated final class AdaptiveTTSPlayer: @unchecked Sendable {
                 try self.setupAndStartEngineLocked()
                 self.startRateTimerLocked()
             } catch {
-                self.onError?("Ошибка перезапуска TTS-выхода: \(error.localizedDescription)")
+                self.onError?("Failed to restart TTS output: \(error.localizedDescription)")
             }
         }
     }
@@ -270,7 +279,7 @@ public nonisolated final class AdaptiveTTSPlayer: @unchecked Sendable {
             }
 
             do {
-                let audio = try await synthesizer.synthesize(item.text, language: item.language)
+                let audio = try await synthesizer.synthesize(item.text, languageCode: item.languageCode)
                 let stillValid = lock.withLock { s -> Bool in
                     s.isSynthesizing = false
                     s.synthesizingSeconds = 0
@@ -289,7 +298,7 @@ public nonisolated final class AdaptiveTTSPlayer: @unchecked Sendable {
                 if case SpeechSynthesizerError.emptyAudio = error {
                     continue
                 }
-                onError?("Ошибка TTS: \(error.localizedDescription)")
+                onError?("TTS error: \(error.localizedDescription)")
             }
 
             emitTelemetry()
@@ -410,7 +419,7 @@ public nonisolated final class AdaptiveTTSPlayer: @unchecked Sendable {
                 throw NSError(
                     domain: NSOSStatusErrorDomain,
                     code: Int(status),
-                    userInfo: [NSLocalizedDescriptionKey: "Не удалось привязать TTS к аудиоустройству (OSStatus \(status))"]
+                    userInfo: [NSLocalizedDescriptionKey: "Failed to bind TTS to audio device (OSStatus \(status))"]
                 )
             }
         }

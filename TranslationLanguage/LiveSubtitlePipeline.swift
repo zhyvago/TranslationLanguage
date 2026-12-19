@@ -8,6 +8,7 @@ public nonisolated struct SubtitleEntry: Identifiable, Sendable {
     public let speakerLabel: String?
     public let speakerIndex: Int?
     public let sourceLanguageCode: String
+    public let targetLanguageCode: String
     public let originalText: String
     public let translatedText: String
     public let asrMs: Int
@@ -25,6 +26,7 @@ public nonisolated struct SubtitleEntry: Identifiable, Sendable {
         speakerLabel: String? = nil,
         speakerIndex: Int? = nil,
         sourceLanguageCode: String = "en",
+        targetLanguageCode: String = "ru",
         originalText: String,
         translatedText: String,
         asrMs: Int,
@@ -37,6 +39,7 @@ public nonisolated struct SubtitleEntry: Identifiable, Sendable {
         self.speakerLabel = speakerLabel
         self.speakerIndex = speakerIndex
         self.sourceLanguageCode = sourceLanguageCode
+        self.targetLanguageCode = targetLanguageCode
         self.originalText = originalText
         self.translatedText = translatedText
         self.asrMs = asrMs
@@ -134,18 +137,19 @@ private nonisolated final class LanguageMemory: @unchecked Sendable {
     }
 }
 
-/// Coordinates live draft updates and optional draft Russian translation.
+/// Coordinates live draft updates and optional draft target-language translation.
 /// Draft translation only runs while Metal GPU is idle and is immediately cancelled on clause commit.
 private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable {
     private struct State {
         var enabled: Bool = false
+        var targetLanguageCode: String = "ru"
         var pendingCommitCount: Int = 0
         var generation: UInt64 = 0
         var currentDraftText: String = ""
         var currentDraftLangCode: String = "en"
         var currentDraftAsrMs: Int = 0
-        var lastDraftRu: String?
-        var lastDraftEnForRu: String?
+        var lastDraftTranslation: String?
+        var lastDraftSourceForTranslation: String?
         var activeTask: Task<Void, Never>?
         var onDraftUpdate: (@Sendable (DraftSubtitle?) -> Void)?
     }
@@ -154,23 +158,53 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
 
     func configure(
         enabled: Bool,
+        targetLanguageCode: String,
         onDraftUpdate: @escaping @Sendable (DraftSubtitle?) -> Void
     ) {
+        let normalizedTarget = targetLanguageCode.lowercased()
         let oldTask = lock.withLock { s -> Task<Void, Never>? in
             let old = s.activeTask
             s.activeTask = nil
             s.enabled = enabled
+            s.targetLanguageCode = normalizedTarget
             s.pendingCommitCount = 0
             s.generation &+= 1
             s.currentDraftText = ""
             s.currentDraftLangCode = "en"
             s.currentDraftAsrMs = 0
-            s.lastDraftRu = nil
-            s.lastDraftEnForRu = nil
+            s.lastDraftTranslation = nil
+            s.lastDraftSourceForTranslation = nil
             s.onDraftUpdate = onDraftUpdate
             return old
         }
         oldTask?.cancel()
+    }
+
+    func setTargetLanguageCode(_ code: String) {
+        let normalized = code.lowercased()
+        let action = lock.withLock { s -> (Task<Void, Never>?, (@Sendable (DraftSubtitle?) -> Void)?, DraftSubtitle?) in
+            guard s.targetLanguageCode != normalized else { return (nil, nil, nil) }
+            s.targetLanguageCode = normalized
+            let task = s.activeTask
+            s.activeTask = nil
+            s.generation &+= 1
+            s.lastDraftTranslation = nil
+            s.lastDraftSourceForTranslation = nil
+            let draft: DraftSubtitle? = s.currentDraftText.isEmpty
+                ? nil
+                : DraftSubtitle(
+                    originalText: s.currentDraftText,
+                    draftTranslatedText: s.currentDraftLangCode == normalized ? s.currentDraftText : nil,
+                    sourceLanguageCode: s.currentDraftLangCode,
+                    asrMs: s.currentDraftAsrMs,
+                    isTranslatingDraft: false
+                )
+            return (task, s.onDraftUpdate, draft)
+        }
+        action.0?.cancel()
+        if let callback = action.1, let draft = action.2 {
+            callback(draft)
+        }
     }
 
     func setEnabled(_ enabled: Bool) {
@@ -181,8 +215,8 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
                 let task = s.activeTask
                 s.activeTask = nil
                 s.generation &+= 1
-                s.lastDraftRu = nil
-                s.lastDraftEnForRu = nil
+                s.lastDraftTranslation = nil
+                s.lastDraftSourceForTranslation = nil
                 let draft: DraftSubtitle? = s.currentDraftText.isEmpty
                     ? nil
                     : DraftSubtitle(
@@ -228,8 +262,8 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
             s.currentDraftText = ""
             s.currentDraftLangCode = "en"
             s.currentDraftAsrMs = 0
-            s.lastDraftRu = nil
-            s.lastDraftEnForRu = nil
+            s.lastDraftTranslation = nil
+            s.lastDraftSourceForTranslation = nil
             return (task, s.onDraftUpdate)
         }
         taskToCancel?.cancel()
@@ -253,12 +287,13 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
             immediateDraft: DraftSubtitle,
             taskToCancel: Task<Void, Never>?,
             shouldTranslate: Bool,
+            targetLanguageCode: String,
             myGen: UInt64
         ) in
             let isUnchanged = (text == s.currentDraftText)
             let isGrowingPrefix: Bool
-            if let prevEn = s.lastDraftEnForRu, !prevEn.isEmpty {
-                let a = prevEn.lowercased()
+            if let prevSrc = s.lastDraftSourceForTranslation, !prevSrc.isEmpty {
+                let a = prevSrc.lowercased()
                 let b = text.lowercased()
                 isGrowingPrefix = b.hasPrefix(a) || a.hasPrefix(b)
             } else {
@@ -266,22 +301,23 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
             }
 
             if !isGrowingPrefix {
-                s.lastDraftRu = nil
-                s.lastDraftEnForRu = nil
+                s.lastDraftTranslation = nil
+                s.lastDraftSourceForTranslation = nil
             }
 
             s.currentDraftText = text
             s.currentDraftLangCode = sourceLanguageCode
             s.currentDraftAsrMs = asrMs
 
+            let targetCode = s.targetLanguageCode
             let wordCount = text.split(whereSeparator: \.isWhitespace).count
-            let isRussian = (sourceLanguageCode == "ru")
+            let isSameLanguage = (sourceLanguageCode == targetCode)
             let canTranslate = s.enabled
-                && !isRussian
+                && !isSameLanguage
                 && s.pendingCommitCount == 0
                 && wordCount >= 2
                 && text.count >= 6
-                && (!isUnchanged || s.lastDraftRu == nil)
+                && (!isUnchanged || s.lastDraftTranslation == nil)
 
             let oldTask: Task<Void, Never>?
             if canTranslate {
@@ -292,15 +328,15 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
                 oldTask = nil
             }
 
-            let draftRu: String? = isRussian ? text : (s.enabled ? s.lastDraftRu : nil)
+            let draftTranslated: String? = isSameLanguage ? text : (s.enabled ? s.lastDraftTranslation : nil)
             let draft = DraftSubtitle(
                 originalText: text,
-                draftTranslatedText: draftRu,
+                draftTranslatedText: draftTranslated,
                 sourceLanguageCode: sourceLanguageCode,
                 asrMs: asrMs,
                 isTranslatingDraft: canTranslate
             )
-            return (s.onDraftUpdate, draft, oldTask, canTranslate, s.generation)
+            return (s.onDraftUpdate, draft, oldTask, canTranslate, targetCode, s.generation)
         }
 
         plan.taskToCancel?.cancel()
@@ -314,7 +350,7 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
                 let result = try await engine.translate(
                     text,
                     sourceLanguageCode: sourceLanguageCode,
-                    targetLanguageCode: "ru",
+                    targetLanguageCode: plan.targetLanguageCode,
                     maxTokens: 96
                 )
                 guard !Task.isCancelled, !result.text.isEmpty else { return }
@@ -327,8 +363,8 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
                     else {
                         return (nil, nil)
                     }
-                    s.lastDraftRu = result.text
-                    s.lastDraftEnForRu = text
+                    s.lastDraftTranslation = result.text
+                    s.lastDraftSourceForTranslation = text
                     let updated = DraftSubtitle(
                         originalText: text,
                         draftTranslatedText: result.text,
@@ -349,7 +385,7 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
                     }
                     let updated = DraftSubtitle(
                         originalText: text,
-                        draftTranslatedText: s.enabled ? s.lastDraftRu : nil,
+                        draftTranslatedText: s.enabled ? s.lastDraftTranslation : nil,
                         sourceLanguageCode: sourceLanguageCode,
                         asrMs: s.currentDraftAsrMs,
                         isTranslatingDraft: false
@@ -381,8 +417,8 @@ private nonisolated final class DraftTranslationCoordinator: @unchecked Sendable
             s.currentDraftText = ""
             s.currentDraftLangCode = "en"
             s.currentDraftAsrMs = 0
-            s.lastDraftRu = nil
-            s.lastDraftEnForRu = nil
+            s.lastDraftTranslation = nil
+            s.lastDraftSourceForTranslation = nil
             s.onDraftUpdate = nil
             return task
         }
@@ -677,6 +713,7 @@ public actor LiveSubtitlePipeline {
     private let diarizerWorker = SpeakerDiarizerWorker()
     private let languageMemory = LanguageMemory()
     private let draftCoordinator = DraftTranslationCoordinator()
+    private let targetLanguageLock = OSAllocatedUnfairLock<String>(initialState: "ru")
     private let speechActiveLock = OSAllocatedUnfairLock<Bool>(initialState: false)
 
     public private(set) var isRunning = false
@@ -700,9 +737,16 @@ public actor LiveSubtitlePipeline {
         vadManager != nil && asrManager != nil
     }
 
-    /// Toggles experimental draft Russian translation on the fly without restarting subtitles
+    /// Toggles experimental draft translation on the fly without restarting subtitles
     public nonisolated func setDraftTranslationEnabled(_ enabled: Bool) {
         draftCoordinator.setEnabled(enabled)
+    }
+
+    /// Updates the target translation language on the fly without restarting subtitles
+    public nonisolated func setTargetLanguageCode(_ code: String) {
+        let normalized = code.lowercased()
+        targetLanguageLock.withLock { $0 = normalized }
+        draftCoordinator.setTargetLanguageCode(normalized)
     }
 
     /// Downloads and compiles CoreML models for Silero VAD, Parakeet TDT v3, and optionally DiarizerManager
@@ -711,12 +755,12 @@ public actor LiveSubtitlePipeline {
         onStatus: (@Sendable (String) -> Void)? = nil
     ) async throws {
         if vadManager == nil {
-            onStatus?("Загрузка Silero VAD (CoreML)...")
+            onStatus?("Loading Silero VAD (CoreML)...")
             vadManager = try await VadManager()
         }
 
         if asrManager == nil {
-            onStatus?("Загрузка Parakeet TDT v3 (CoreML, ~500 МБ)...")
+            onStatus?("Loading Parakeet TDT v3 (CoreML, ~500 MB)...")
             let models = try await AsrModels.downloadAndLoad(version: .v3)
             let manager = AsrManager(config: .default)
             try await manager.loadModels(models)
@@ -724,7 +768,7 @@ public actor LiveSubtitlePipeline {
         }
 
         if includeDiarizer && !diarizerWorker.isLoaded {
-            onStatus?("Загрузка Diarizer Pyannote + WeSpeaker (~100 МБ)...")
+            onStatus?("Loading Diarizer Pyannote + WeSpeaker (~100 MB)...")
             try await diarizerWorker.loadIfNeeded()
         }
     }
@@ -750,6 +794,7 @@ public actor LiveSubtitlePipeline {
     }
 
     public func start(
+        targetLanguageCode: String = "ru",
         enableDiarization: Bool = true,
         enableDraftTranslation: Bool = false,
         onStateChange: @escaping @Sendable (LiveSpeechState) -> Void,
@@ -773,8 +818,14 @@ public actor LiveSubtitlePipeline {
         }
         languageMemory.reset()
 
+        let normalizedTarget = targetLanguageCode.lowercased()
+        targetLanguageLock.withLock { $0 = normalizedTarget }
         speechActiveLock.withLock { $0 = false }
-        draftCoordinator.configure(enabled: enableDraftTranslation, onDraftUpdate: onDraftUpdate)
+        draftCoordinator.configure(
+            enabled: enableDraftTranslation,
+            targetLanguageCode: normalizedTarget,
+            onDraftUpdate: onDraftUpdate
+        )
 
         // 1. Translation worker (Metal GPU) + diarization: fully decoupled from ANE/VAD
         let (commitStream, commitCont) = AsyncStream<CommittedClause>.makeStream(
@@ -786,6 +837,7 @@ public actor LiveSubtitlePipeline {
         let diarizer = self.diarizerWorker
         let langMemory = self.languageMemory
         let coordinator = self.draftCoordinator
+        let targetLangLock = self.targetLanguageLock
         let speechActive = self.speechActiveLock
         let useDiarization = enableDiarization
 
@@ -802,14 +854,16 @@ public actor LiveSubtitlePipeline {
                         : nil
 
                     let detectedLang = langMemory.resolve(for: clause.text, speakerIndex: speaker?.index)
+                    let targetCode = targetLangLock.withLock { $0 }
 
-                    // Skip TranslateGemma when the speaker is already speaking Russian
-                    if detectedLang.code == "ru" {
+                    // Skip TranslateGemma when the speaker is already speaking the target language
+                    if detectedLang.code == targetCode {
                         onEntryUpsert(SubtitleEntry(
                             id: clause.id,
                             speakerLabel: speaker?.label,
                             speakerIndex: speaker?.index,
                             sourceLanguageCode: detectedLang.code,
+                            targetLanguageCode: targetCode,
                             originalText: clause.text,
                             translatedText: clause.text,
                             asrMs: clause.asrMs,
@@ -826,6 +880,7 @@ public actor LiveSubtitlePipeline {
                             speakerLabel: speaker?.label,
                             speakerIndex: speaker?.index,
                             sourceLanguageCode: detectedLang.code,
+                            targetLanguageCode: targetCode,
                             originalText: clause.text,
                             translatedText: "",
                             asrMs: clause.asrMs,
@@ -840,7 +895,7 @@ public actor LiveSubtitlePipeline {
                             let mtResult = try await engine.translate(
                                 clause.text,
                                 sourceLanguageCode: detectedLang.code,
-                                targetLanguageCode: "ru",
+                                targetLanguageCode: targetCode,
                                 maxTokens: 256
                             ) { chunk in
                                 let textToEmit: String? = streamStateLock.withLock { s in
@@ -862,6 +917,7 @@ public actor LiveSubtitlePipeline {
                                         speakerLabel: speaker?.label,
                                         speakerIndex: speaker?.index,
                                         sourceLanguageCode: detectedLang.code,
+                                        targetLanguageCode: targetCode,
                                         originalText: clause.text,
                                         translatedText: currentText,
                                         asrMs: clause.asrMs,
@@ -884,6 +940,7 @@ public actor LiveSubtitlePipeline {
                                 speakerLabel: speaker?.label,
                                 speakerIndex: speaker?.index,
                                 sourceLanguageCode: detectedLang.code,
+                                targetLanguageCode: targetCode,
                                 originalText: clause.text,
                                 translatedText: finalText,
                                 asrMs: clause.asrMs,
@@ -903,6 +960,7 @@ public actor LiveSubtitlePipeline {
                                 speakerLabel: speaker?.label,
                                 speakerIndex: speaker?.index,
                                 sourceLanguageCode: detectedLang.code,
+                                targetLanguageCode: targetCode,
                                 originalText: clause.text,
                                 translatedText: partial.isEmpty ? clause.text : partial,
                                 asrMs: clause.asrMs,
@@ -916,7 +974,7 @@ public actor LiveSubtitlePipeline {
                 } catch is CancellationError {
                     break
                 } catch {
-                    onError("Ошибка перевода: \(error.localizedDescription)")
+                    onError("Translation error: \(error.localizedDescription)")
                 }
 
                 let queueEmpty = coordinator.noteCommitFinished()
@@ -1034,7 +1092,7 @@ public actor LiveSubtitlePipeline {
                         )
                     }
                 } catch {
-                    onError("Ошибка ASR: \(error.localizedDescription)")
+                    onError("ASR error: \(error.localizedDescription)")
                     if isFinalFlush {
                         speechBuffer.removeAll(keepingCapacity: true)
                         samplesSinceLastDraft = 0
@@ -1098,7 +1156,7 @@ public actor LiveSubtitlePipeline {
                             }
                         }
                     } catch {
-                        onError("Ошибка VAD: \(error.localizedDescription)")
+                        onError("VAD error: \(error.localizedDescription)")
                     }
                 }
             }
