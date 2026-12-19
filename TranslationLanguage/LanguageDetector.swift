@@ -134,7 +134,8 @@ public nonisolated enum LanguageDetector {
             return .fromCode(fallbackCode, confidence: fallbackProb)
         }
 
-        return .fromCode(fallbackCode, confidence: bestConf)
+        // Неуверенный fallback: передаём confidence = 0, чтобы LanguageMemory не закрепляла его как уверенный
+        return .fromCode(fallbackCode, confidence: 0)
     }
 
     // MARK: - Helpers

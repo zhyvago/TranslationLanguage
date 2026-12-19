@@ -248,6 +248,7 @@ final class TranslatorAppViewModel: ObservableObject {
     private let subtitlePipeline: LiveSubtitlePipeline
     private let subtitlesWindow = LiveSubtitlesWindowController()
     private var spokenEntryIDs: Set<UUID> = []
+    private var voiceoverToggleGeneration: UInt64 = 0
     private var activeTask: Task<Void, Never>?
 
     init() {
@@ -547,8 +548,10 @@ final class TranslatorAppViewModel: ObservableObject {
     // MARK: - Block 2: Synchronous Voiceover (TTS + Adaptive TimePitch + Core Audio Ducking)
 
     func setVoiceoverEnabled(_ enabled: Bool) async {
+        voiceoverToggleGeneration &+= 1
+        let myGen = voiceoverToggleGeneration
+
         if enabled {
-            guard !isLoadingVoiceover else { return }
             isLoadingVoiceover = true
             subtitlesWindow.viewModel.isLoadingVoiceover = true
             ttsStatus = "Загрузка TTS..."
@@ -560,6 +563,12 @@ final class TranslatorAppViewModel: ObservableObject {
                     Task { @MainActor in vm.ttsStatus = msg }
                 }
 
+                // Если за время загрузки пользователь уже выключил озвучку — откатываемся
+                guard voiceoverToggleGeneration == myGen else {
+                    await ttsPlayer.stopAndUnload()
+                    return
+                }
+
                 isVoiceoverEnabled = true
                 if subtitlesWindow.viewModel.isVoiceoverEnabled != true {
                     subtitlesWindow.viewModel.isVoiceoverEnabled = true
@@ -568,6 +577,7 @@ final class TranslatorAppViewModel: ObservableObject {
                 // 2. Затем переключаем Process Tap в режим mutedWhenTapped + ducking pass-through
                 applyDuckingRoutingState()
             } catch {
+                guard voiceoverToggleGeneration == myGen else { return }
                 isVoiceoverEnabled = false
                 if subtitlesWindow.viewModel.isVoiceoverEnabled != false {
                     subtitlesWindow.viewModel.isVoiceoverEnabled = false
@@ -576,18 +586,24 @@ final class TranslatorAppViewModel: ObservableObject {
                 subtitlesWindow.viewModel.lastError = ttsStatus
             }
 
-            isLoadingVoiceover = false
-            subtitlesWindow.viewModel.isLoadingVoiceover = false
+            if voiceoverToggleGeneration == myGen {
+                isLoadingVoiceover = false
+                subtitlesWindow.viewModel.isLoadingVoiceover = false
+            }
         } else {
             isVoiceoverEnabled = false
+            isLoadingVoiceover = false
+            subtitlesWindow.viewModel.isLoadingVoiceover = false
             if subtitlesWindow.viewModel.isVoiceoverEnabled != false {
                 subtitlesWindow.viewModel.isVoiceoverEnabled = false
             }
             // Сначала возвращаем tap в .unmuted, чтобы звук звонка мгновенно пошёл напрямую
             try? incomingTap.setDuckingPassThroughEnabled(false)
             await ttsPlayer.stopAndUnload()
-            subtitlesWindow.viewModel.ttsTelemetry = .inactive
-            ttsStatus = ""
+            if voiceoverToggleGeneration == myGen {
+                subtitlesWindow.viewModel.ttsTelemetry = .inactive
+                ttsStatus = ""
+            }
         }
     }
 

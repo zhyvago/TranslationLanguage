@@ -836,46 +836,48 @@ public actor LiveSubtitlePipeline {
 
                         // Группируем частые суб-токенные обновления (~50 мс), чтобы текст плавно «наливался» словами
                         let streamStateLock = OSAllocatedUnfairLock(initialState: (text: "", lastEmit: ContinuousClock.now))
-                        let mtResult = try await engine.translate(
-                            clause.text,
-                            sourceLanguageCode: detectedLang.code,
-                            targetLanguageCode: "ru",
-                            maxTokens: 256
-                        ) { chunk in
-                            let textToEmit: String? = streamStateLock.withLock { s in
-                                s.text += chunk
-                                let now = ContinuousClock.now
-                                let elapsed = now - s.lastEmit
-                                let ms = Double(elapsed.components.seconds) * 1000.0
-                                    + Double(elapsed.components.attoseconds) / 1e15
-                                if ms >= 50.0 || chunk.contains(" ") || chunk.contains("\n") {
-                                    s.lastEmit = now
-                                    return s.text
+                        do {
+                            let mtResult = try await engine.translate(
+                                clause.text,
+                                sourceLanguageCode: detectedLang.code,
+                                targetLanguageCode: "ru",
+                                maxTokens: 256
+                            ) { chunk in
+                                let textToEmit: String? = streamStateLock.withLock { s in
+                                    s.text += chunk
+                                    let now = ContinuousClock.now
+                                    let elapsed = now - s.lastEmit
+                                    let ms = Double(elapsed.components.seconds) * 1000.0
+                                        + Double(elapsed.components.attoseconds) / 1e15
+                                    if ms >= 50.0 || chunk.contains(" ") || chunk.contains("\n") {
+                                        s.lastEmit = now
+                                        return s.text
+                                    }
+                                    return nil
                                 }
-                                return nil
+                                if let currentText = textToEmit {
+                                    onEntryUpsert(SubtitleEntry(
+                                        id: clause.id,
+                                        timestamp: createdAt,
+                                        speakerLabel: speaker?.label,
+                                        speakerIndex: speaker?.index,
+                                        sourceLanguageCode: detectedLang.code,
+                                        originalText: clause.text,
+                                        translatedText: currentText,
+                                        asrMs: clause.asrMs,
+                                        diarMs: speaker?.elapsedMs ?? 0,
+                                        mtMs: 0,
+                                        isStreaming: true
+                                    ))
+                                }
                             }
-                            if let currentText = textToEmit {
-                                onEntryUpsert(SubtitleEntry(
-                                    id: clause.id,
-                                    timestamp: createdAt,
-                                    speakerLabel: speaker?.label,
-                                    speakerIndex: speaker?.index,
-                                    sourceLanguageCode: detectedLang.code,
-                                    originalText: clause.text,
-                                    translatedText: currentText,
-                                    asrMs: clause.asrMs,
-                                    diarMs: speaker?.elapsedMs ?? 0,
-                                    mtMs: 0,
-                                    isStreaming: true
-                                ))
-                            }
-                        }
 
-                        let finalText = mtResult.text.isEmpty
-                            ? streamStateLock.withLock { $0.text }.trimmingCharacters(in: .whitespacesAndNewlines)
-                            : mtResult.text
+                            let streamedFallback = streamStateLock.withLock { $0.text }
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                            let finalText = mtResult.text.isEmpty
+                                ? (streamedFallback.isEmpty ? clause.text : streamedFallback)
+                                : mtResult.text
 
-                        if !finalText.isEmpty {
                             onEntryUpsert(SubtitleEntry(
                                 id: clause.id,
                                 timestamp: createdAt,
@@ -889,6 +891,26 @@ public actor LiveSubtitlePipeline {
                                 mtMs: mtResult.metrics.totalTimeMs,
                                 isStreaming: false
                             ))
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            // Закрываем стриминг-строку, чтобы в ленте не зависал курсор «… ▍»
+                            let partial = streamStateLock.withLock { $0.text }
+                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                            onEntryUpsert(SubtitleEntry(
+                                id: clause.id,
+                                timestamp: createdAt,
+                                speakerLabel: speaker?.label,
+                                speakerIndex: speaker?.index,
+                                sourceLanguageCode: detectedLang.code,
+                                originalText: clause.text,
+                                translatedText: partial.isEmpty ? clause.text : partial,
+                                asrMs: clause.asrMs,
+                                diarMs: speaker?.elapsedMs ?? 0,
+                                mtMs: 0,
+                                isStreaming: false
+                            ))
+                            throw error
                         }
                     }
                 } catch is CancellationError {
@@ -970,12 +992,22 @@ public actor LiveSubtitlePipeline {
                         samplesSinceLastDraft = 0
 
                         coordinator.noteCommitQueued()
-                        commitCont.yield(CommittedClause(
+                        let yieldResult = commitCont.yield(CommittedClause(
                             id: UUID(),
                             text: committed,
                             audio: audioSlice,
                             asrMs: asrMs
                         ))
+                        switch yieldResult {
+                        case .enqueued:
+                            break
+                        case .dropped, .terminated:
+                            // Буфер переполнен (старый элемент сброшен) или поток закрыт —
+                            // корректируем счётчик, чтобы не заблокировать черновой RU-перевод
+                            _ = coordinator.noteCommitFinished()
+                        @unknown default:
+                            break
+                        }
 
                         if isFinalFlush || decision.remainingDraftText.isEmpty {
                             coordinator.clear()

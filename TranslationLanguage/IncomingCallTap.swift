@@ -289,6 +289,7 @@ public nonisolated final class IncomingCallTap: @unchecked Sendable {
     private var activeMode: TapCaptureMode?
     private var activeOutputUID: String?
     private var duckingPassThroughEnabled = false
+    private var lifecycleGeneration: UInt64 = 0
 
     private var converterTo16k: AVAudioConverter?
     private var converterTo48k: AVAudioConverter?
@@ -354,12 +355,18 @@ public nonisolated final class IncomingCallTap: @unchecked Sendable {
     public func setDuckingPassThroughEnabled(_ enabled: Bool) throws {
         try controlQueue.sync {
             guard duckingPassThroughEnabled != enabled else { return }
+            let previous = duckingPassThroughEnabled
             duckingPassThroughEnabled = enabled
             if !enabled {
                 duckingEnvelope.setActive(false)
             }
             if let mode = activeMode {
-                try startLocked(mode: mode, enableDuckingPassThrough: enabled)
+                do {
+                    try startLocked(mode: mode, enableDuckingPassThrough: enabled)
+                } catch {
+                    duckingPassThroughEnabled = previous
+                    throw error
+                }
             }
         }
     }
@@ -695,7 +702,24 @@ public nonisolated final class IncomingCallTap: @unchecked Sendable {
                     cb?()
                 }
             } catch {
-                // Если новое устройство ещё не готово, не крашимся — остаёмся в безопасном состоянии
+                // При переключении AirPods новое устройство может инициализироваться с задержкой —
+                // делаем отложенную повторную попытку, если пользователь сам не остановил захват
+                let retryGen = self.lifecycleGeneration
+                self.controlQueue.asyncAfter(deadline: .now() + .milliseconds(450)) { [weak self] in
+                    guard let self,
+                          self.lifecycleGeneration == retryGen,
+                          self.activeMode == nil
+                    else { return }
+                    do {
+                        try self.startLocked(mode: mode, enableDuckingPassThrough: passThrough)
+                        let cb = self.onOutputDeviceChanged
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            cb?()
+                        }
+                    } catch {
+                        // Устройство так и не стало доступным — остаёмся в безопасном остановленном состоянии
+                    }
+                }
             }
         }
 
@@ -887,6 +911,7 @@ public nonisolated final class IncomingCallTap: @unchecked Sendable {
     }
 
     private func stopLocked() {
+        lifecycleGeneration &+= 1
         removeOutputDeviceListenerLocked()
 
         drainTimer?.cancel()

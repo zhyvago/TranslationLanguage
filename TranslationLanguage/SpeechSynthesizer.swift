@@ -217,16 +217,44 @@ public nonisolated final class SystemSpeechSynthesizer: SpeechSynthesizer, @unch
         }
     }
 
+    /// Потокобезопасный делегат с привязкой к конкретному экземпляру AVSpeechUtterance,
+    /// чтобы отложенный didFinish от предыдущей фразы никогда не оборвал следующую.
     private nonisolated final class DelegateProxy: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
-        var onFinish: (@Sendable () -> Void)?
-        var onCancel: (@Sendable () -> Void)?
+        private struct Handlers {
+            var finish: (@Sendable () -> Void)?
+            var cancel: (@Sendable () -> Void)?
+        }
+
+        private let lock = OSAllocatedUnfairLock(initialState: [ObjectIdentifier: Handlers]())
+
+        func register(
+            utterance: AVSpeechUtterance,
+            onFinish: @escaping @Sendable () -> Void,
+            onCancel: @escaping @Sendable () -> Void
+        ) {
+            let key = ObjectIdentifier(utterance)
+            lock.withLock { $0[key] = Handlers(finish: onFinish, cancel: onCancel) }
+        }
+
+        func unregister(utterance: AVSpeechUtterance) {
+            let key = ObjectIdentifier(utterance)
+            lock.withLock { _ = $0.removeValue(forKey: key) }
+        }
+
+        func clearAll() {
+            lock.withLock { $0.removeAll() }
+        }
 
         func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-            onFinish?()
+            let key = ObjectIdentifier(utterance)
+            let handler = lock.withLock { $0.removeValue(forKey: key)?.finish }
+            handler?()
         }
 
         func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-            onCancel?()
+            let key = ObjectIdentifier(utterance)
+            let handler = lock.withLock { $0.removeValue(forKey: key)?.cancel }
+            handler?()
         }
     }
 
@@ -294,6 +322,7 @@ public nonisolated final class SystemSpeechSynthesizer: SpeechSynthesizer, @unch
                 self.synthesizer?.stopSpeaking(at: .immediate)
                 self.synthesizer?.delegate = nil
                 self.synthesizer = nil
+                self.delegateProxy.clearAll()
 
                 let pendingJob = self.stateLock.withLock { s -> SynthesisJob? in
                     s.loaded = false
@@ -329,23 +358,6 @@ public nonisolated final class SystemSpeechSynthesizer: SpeechSynthesizer, @unch
                         return
                     }
 
-                    let job = SynthesisJob()
-                    job.continuation = continuation
-                    self.stateLock.withLock { $0.activeJob = job }
-
-                    self.delegateProxy.onFinish = { [weak self] in
-                        job.finishSuccess()
-                        self?.stateLock.withLock { s in
-                            if s.activeJob === job { s.activeJob = nil }
-                        }
-                    }
-                    self.delegateProxy.onCancel = { [weak self] in
-                        job.finishError(CancellationError())
-                        self?.stateLock.withLock { s in
-                            if s.activeJob === job { s.activeJob = nil }
-                        }
-                    }
-
                     let utterance = AVSpeechUtterance(string: trimmed)
                     if let voiceID, let voice = AVSpeechSynthesisVoice(identifier: voiceID) {
                         utterance.voice = voice
@@ -357,10 +369,31 @@ public nonisolated final class SystemSpeechSynthesizer: SpeechSynthesizer, @unch
                     utterance.preUtteranceDelay = 0
                     utterance.postUtteranceDelay = 0
 
+                    let job = SynthesisJob()
+                    job.continuation = continuation
+                    self.stateLock.withLock { $0.activeJob = job }
+
+                    self.delegateProxy.register(
+                        utterance: utterance,
+                        onFinish: { [weak self] in
+                            job.finishSuccess()
+                            self?.stateLock.withLock { s in
+                                if s.activeJob === job { s.activeJob = nil }
+                            }
+                        },
+                        onCancel: { [weak self] in
+                            job.finishError(CancellationError())
+                            self?.stateLock.withLock { s in
+                                if s.activeJob === job { s.activeJob = nil }
+                            }
+                        }
+                    )
+
                     synth.write(utterance) { [weak self] buffer in
                         guard let pcm = buffer as? AVAudioPCMBuffer else { return }
                         let isDone = job.append(pcm)
                         if isDone {
+                            self?.delegateProxy.unregister(utterance: utterance)
                             job.finishSuccess()
                             self?.stateLock.withLock { s in
                                 if s.activeJob === job { s.activeJob = nil }

@@ -80,6 +80,8 @@ public nonisolated final class AdaptiveTTSPlayer: @unchecked Sendable {
     private let config: Config
     private let outputDeviceID: AudioDeviceID?
 
+    private static let audioQueueKey = DispatchSpecificKey<UInt8>()
+
     private let lock = OSAllocatedUnfairLock(initialState: QueueState())
     private let audioQueue = DispatchQueue(label: "com.synctranslator.tts.audio", qos: .userInitiated)
 
@@ -99,6 +101,7 @@ public nonisolated final class AdaptiveTTSPlayer: @unchecked Sendable {
         self.synthesizer = synthesizer
         self.outputDeviceID = outputDeviceID
         self.config = config
+        audioQueue.setSpecific(key: Self.audioQueueKey, value: 1)
     }
 
     deinit {
@@ -293,34 +296,35 @@ public nonisolated final class AdaptiveTTSPlayer: @unchecked Sendable {
         }
     }
 
+    private enum NextUtteranceAction {
+        case immediate(QueuedUtterance)
+        case stopped
+        case parked
+    }
+
     private func nextUtterance(for generation: UInt64) async -> QueuedUtterance? {
         await withCheckedContinuation { continuation in
-            let immediate: QueuedUtterance? = lock.withLock { s in
+            let action: NextUtteranceAction = lock.withLock { s in
                 guard s.isRunning && s.generation == generation else {
-                    return nil
+                    return .stopped
                 }
                 if !s.pending.isEmpty {
                     let first = s.pending.removeFirst()
                     s.isSynthesizing = true
                     s.synthesizingSeconds = first.estimatedSeconds
-                    return first
+                    return .immediate(first)
                 }
                 s.waiter = continuation
-                return nil
+                return .parked
             }
 
-            if let immediate {
-                continuation.resume(returning: immediate)
-            } else {
-                let isStopped = lock.withLock { !$0.isRunning || $0.generation != generation }
-                if isStopped {
-                    let w = lock.withLock { s -> CheckedContinuation<QueuedUtterance?, Never>? in
-                        let c = s.waiter
-                        s.waiter = nil
-                        return c
-                    }
-                    w?.resume(returning: nil)
-                }
+            switch action {
+            case .immediate(let item):
+                continuation.resume(returning: item)
+            case .stopped:
+                continuation.resume(returning: nil)
+            case .parked:
+                break
             }
         }
     }
@@ -335,18 +339,22 @@ public nonisolated final class AdaptiveTTSPlayer: @unchecked Sendable {
             guard let pcmBuffer = self.convertToEngineBufferLocked(audio) else { return }
 
             let durationSec = Double(pcmBuffer.frameLength) / self.engineSampleRate
-            let becameSpeaking = self.lock.withLock { s -> Bool in
-                guard s.isRunning && s.generation == generation else { return false }
+            let stateUpdate = self.lock.withLock { s -> (isValid: Bool, becameSpeaking: Bool) in
+                guard s.isRunning && s.generation == generation else {
+                    return (false, false)
+                }
                 s.scheduledBuffers += 1
                 s.scheduledSeconds += durationSec
                 if !s.lastSpeakingFlag {
                     s.lastSpeakingFlag = true
-                    return true
+                    return (true, true)
                 }
-                return false
+                return (true, false)
             }
 
-            if becameSpeaking {
+            guard stateUpdate.isValid else { return }
+
+            if stateUpdate.becameSpeaking {
                 self.onSpeakingStateChanged?(true)
             }
 
@@ -441,8 +449,12 @@ public nonisolated final class AdaptiveTTSPlayer: @unchecked Sendable {
     }
 
     private func stopAudioGraphSync() {
-        audioQueue.sync {
+        if DispatchQueue.getSpecific(key: Self.audioQueueKey) != nil {
             stopEngineLocked()
+        } else {
+            audioQueue.sync {
+                stopEngineLocked()
+            }
         }
     }
 

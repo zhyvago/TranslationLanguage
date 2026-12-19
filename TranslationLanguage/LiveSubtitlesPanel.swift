@@ -483,6 +483,13 @@ private struct LiveSubtitlesView: View {
                 .allowsHitTesting(false)
         }
         .ignoresSafeArea(.all, edges: .top)
+        .onDisappear {
+            pendingScrollTask?.cancel()
+            pendingScrollTask = nil
+            resetGuardTask?.cancel()
+            resetGuardTask = nil
+            isProgrammaticScroll = false
+        }
     }
 
     @ViewBuilder
