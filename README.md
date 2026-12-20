@@ -33,7 +33,7 @@ A native, 100% local macOS menu-bar translator for live calls (Slack, Microsoft 
 
 - **Mac with Apple Silicon** (M1 / M2 / M3 / M4; 16 GB RAM minimum, **24 GB recommended** for running Slack/Teams alongside local models).
 - **macOS 15+** (built with Core Audio Process Tap, `Synchronization.Atomic`, and SwiftUI `onScrollGeometryChange`).
-- **Xcode** (with Swift 6 / macOS SDK matching the project's `MACOSX_DEPLOYMENT_TARGET` in `TranslationLanguage.xcodeproj/project.pbxproj`).
+- **Xcode** (with Swift 6 / macOS SDK matching the project's `MACOSX_DEPLOYMENT_TARGET` in `TranslationLanguage.xcodeproj/project.xcproj`).
 - **Headphones** (strongly recommended for calls to avoid acoustic echo).
 - *(Optional)* **[BlackHole 2ch](https://existential.audio/blackhole/)** if you want to test the virtual microphone test-tone / Bypass controls:
   ```bash
@@ -47,7 +47,7 @@ A native, 100% local macOS menu-bar translator for live calls (Slack, Microsoft 
 
 ### 1. Clone the repository
 ```bash
-git clone <your-repo-url>
+git clone https://github.com/zhyvago/TranslationLanguage.git
 cd TranslationLanguage
 ```
 
@@ -122,3 +122,15 @@ After launching, look for the **`character.bubble`** icon in the macOS menu bar 
 - **Only silence / zeros in audio capture:** open *System Settings → Privacy & Security → Screen & System Audio Recording* and verify the app is enabled under *System Audio Recording Only*. If you rebuilt with a new ad-hoc signature, toggle the permission off and back on.
 - **Slack/Teams not detected:** start an active call first, or enable **"Fallback capture (all system audio)"** to capture browser calls (Google Meet, Zoom web, YouTube, etc.).
 - **Bluetooth headphones audio quality:** if Bluetooth switches to low-bandwidth HFP (16 kHz) when using the mic, prefer wired headphones or a separate USB/built-in mic with headphones set to output-only.
+
+---
+
+## License & Third-Party Notices
+
+This project is licensed under the **MIT License** — see [LICENSE](LICENSE) for details.
+
+Third-party components and models used by this project remain under their respective licenses:
+- **[DeepFilterNet3](https://github.com/Rikorose/DeepFilterNet)** (`ThirdParty/DeepFilterNet/`): dual-licensed under MIT / Apache-2.0.
+- **[FluidAudio](https://github.com/FluidInference/FluidAudio)** (Silero VAD, Parakeet TDT v3, Pyannote / WeSpeaker diarization).
+- **[MLX Swift](https://github.com/ml-explore/mlx-swift)** & **[mlx-swift-lm](https://github.com/ml-explore/mlx-swift-lm)** (MIT License).
+- **[TranslateGemma](https://huggingface.co/mlx-community)** weights are downloaded on demand at runtime and subject to Google's Gemma Terms of Use.

@@ -22,3 +22,6 @@ DerivedData/
 # JetBrains IDE
 .idea/
 *.iml
+
+# Local personal notes / roadmaps
+MAN/
